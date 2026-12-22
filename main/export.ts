@@ -39,32 +39,48 @@ export default class Export extends (EventEmitter as new () => TypedEventEmitter
   private text = 'Loading…';
   private percentage = 0;
 
-  private readonly context: ShareServiceContext;
   private process?: PCancelable<void>;
   private areOutputActionsDisabled = false;
   private error?: Error;
   private readonly description: string;
 
   private readonly _start = PCancelable.fn(async (onCancel: OnCancelFunction) => {
+    // A canceled service may still be finishing when a retry starts.
+    const {options, format, video} = this;
+    const context = new ShareServiceContext({
+      plugin: options.plugin,
+      format,
+      prettyFormat: prettifyFormat(format),
+      defaultFileName: video.title,
+      filePath: this.filePath,
+      onProgress: this.onProgress,
+      onCancel: this.cancel
+    });
+    Object.assign(context, options.extras);
     this.error = undefined;
     this.text = 'Loading…';
-    const action = this.options.service.action(this.context) as any;
+    const action = this.options.service.action(context) as any;
 
     onCancel(() => {
-      if (action.cancel && typeof action.cancel === 'function') {
+      context.isCanceled = true;
+      if (action?.cancel && typeof action.cancel === 'function') {
         action.cancel();
       }
-
-      this.context.isCanceled = true;
     });
 
     try {
       await action;
+      if (context.isCanceled) {
+        return;
+      }
+
       this.status = ExportStatus.completed;
       this.text = 'Export completed';
       this.emit('updated', this.data);
     } catch (error) {
-      this.captureError(error as any);
+      if (!context.isCanceled) {
+        this.captureError(error as any);
+      }
     }
   });
 
@@ -81,21 +97,6 @@ export default class Export extends (EventEmitter as new () => TypedEventEmitter
     video.generatePreviewImage();
 
     this.description = `${this.conversionOptions.width} x ${this.conversionOptions.height} at ${this.conversionOptions.fps} FPS`;
-
-    this.context = new ShareServiceContext({
-      plugin: options.plugin,
-      format,
-      prettyFormat: prettifyFormat(format),
-      defaultFileName: video.title,
-      filePath: this.filePath,
-      onProgress: this.onProgress,
-      onCancel: this.cancel
-    });
-
-    // Used for built-in plugins like save-to-disk
-    for (const [key, value] of Object.entries(options.extras)) {
-      (this.context as any)[key] = value;
-    }
 
     setExportMenuItemState(true);
   }
@@ -163,7 +164,9 @@ export default class Export extends (EventEmitter as new () => TypedEventEmitter
       this.process = this._start();
       await this.process;
     } catch (error) {
-      this.captureError(error as any);
+      if (!(error as CancelError).isCanceled) {
+        this.captureError(error as any);
+      }
     }
   };
 
@@ -182,7 +185,7 @@ export default class Export extends (EventEmitter as new () => TypedEventEmitter
     this.conversion?.cancel();
     this.status = ExportStatus.canceled;
     this.text = 'Export canceled';
-    this.context.isCanceled = true;
+    this.cleanConversionListeners();
     this.emit('updated', this.data);
   };
 
