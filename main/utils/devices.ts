@@ -48,9 +48,9 @@ export const getAudioDevices = async () => {
   }
 };
 
-export const getDefaultInputDevice = () => {
+export const getDefaultInputDevice = async () => {
   try {
-    const device = audioDevices.getDefaultInputDevice.sync();
+    const device = await audioDevices.getDefaultInputDevice();
     return {
       id: device.uid,
       name: device.name
@@ -61,11 +61,11 @@ export const getDefaultInputDevice = () => {
   }
 };
 
-export const getSelectedInputDeviceId = () => {
+export const getSelectedInputDeviceId = async () => {
   const audioInputDeviceId = settings.get('audioInputDeviceId', defaultInputDeviceId);
 
   if (audioInputDeviceId === defaultInputDeviceId) {
-    const device = getDefaultInputDevice();
+    const device = await getDefaultInputDevice();
     return device?.id;
   }
 

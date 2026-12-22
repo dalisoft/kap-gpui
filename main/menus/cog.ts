@@ -55,9 +55,12 @@ const getPluginsItem = (): MenuOptions[number] => {
 };
 
 const getMicrophoneItem = async (): Promise<MenuOptions[number]> => {
-  const devices = await getAudioDevices();
+  if (!hasMicrophoneAccess()) {
+    return {id: MenuItemId.audioDevices, label: 'Microphone', visible: false};
+  }
+
+  const [devices, currentDefaultDevice] = await Promise.all([getAudioDevices(), getDefaultInputDevice()]);
   const isRecordAudioEnabled = settings.get('recordAudio');
-  const currentDefaultDevice = getDefaultInputDevice();
 
   let audioInputDeviceId = settings.get('audioInputDeviceId');
   if (!devices.some(device => device.id === audioInputDeviceId)) {
@@ -89,8 +92,7 @@ const getMicrophoneItem = async (): Promise<MenuOptions[number]> => {
           settings.set('audioInputDeviceId', device.id);
         }
       }))
-    ],
-    visible: hasMicrophoneAccess()
+    ]
   };
 };
 

@@ -102,7 +102,7 @@ export const startRecording = async (options: StartRecordingOptions) => {
   if (recordAudio) {
     // In case for some reason the default audio device is not set
     // use the first available device for recording
-    const audioInputDeviceId = getSelectedInputDeviceId();
+    const audioInputDeviceId = await getSelectedInputDeviceId();
     if (audioInputDeviceId) {
       apertureOptions.audioDeviceId = audioInputDeviceId;
     } else {

@@ -1,9 +1,7 @@
 import electron from 'electron';
 import {Container} from 'unstated';
 import {ipcRenderer as ipc} from 'electron-better-ipc';
-// Import {defaultInputDeviceId} from 'common/constants';
-
-const defaultInputDeviceId = 'asd';
+import {defaultInputDeviceId} from '../common/constants';
 
 const SETTINGS_ANALYTICS_BLACKLIST = ['kapturesDir'];
 
@@ -47,9 +45,8 @@ export default class PreferencesContainer extends Container {
   getAudioDevices = async () => {
     const {getAudioDevices, getDefaultInputDevice} = this.remote.require('./utils/devices');
     const {audioInputDeviceId} = this.settings.store;
-    const {name: currentDefaultName} = getDefaultInputDevice() || {};
-
-    const audioDevices = await getAudioDevices();
+    const [audioDevices, currentDefault] = await Promise.all([getAudioDevices(), getDefaultInputDevice()]);
+    const currentDefaultName = currentDefault?.name;
     const updates = {
       audioDevices: [
         {name: `System Default${currentDefaultName ? ` (${currentDefaultName})` : ''}`, id: defaultInputDeviceId},

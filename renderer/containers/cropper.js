@@ -49,7 +49,6 @@ export default class CropperContainer extends Container {
 
     const {settings} = this.remote.require('./common/settings');
     this.settings = settings;
-    this.settings.getSelectedInputDeviceId = this.remote.require('./utils/devices').getSelectedInputDeviceId;
 
     this.state = {
       isRecording: false,
@@ -64,17 +63,27 @@ export default class CropperContainer extends Container {
       isActive: false,
       isReady: false,
       ratio: [1, 1],
-      recordAudio: this.settings.get('recordAudio'),
-      audioInputDeviceId: this.settings.getSelectedInputDeviceId()
+      recordAudio: this.settings.get('recordAudio')
     };
 
-    this.settings.onDidChange('recordAudio', recordAudio => {
-      this.setState({recordAudio});
-    });
+    let revision = 0;
+    const updateAudio = async () => {
+      const request = ++revision;
+      const recordAudio = this.settings.get('recordAudio');
+      const audioInputDeviceId = recordAudio ? await this.remote.require('./utils/devices').getSelectedInputDeviceId() : undefined;
+      if (request === revision) {
+        this.setState({recordAudio, audioInputDeviceId});
+      }
+    };
 
-    this.settings.onDidChange('audioInputDeviceId', async () => {
-      this.setState({audioInputDeviceId: this.settings.getSelectedInputDeviceId()});
-    });
+    const stopAudio = this.settings.onDidChange('recordAudio', updateAudio);
+    const stopDevice = this.settings.onDidChange('audioInputDeviceId', updateAudio);
+    window.addEventListener('unload', () => {
+      revision++;
+      stopAudio();
+      stopDevice();
+    }, {once: true});
+    updateAudio();
   }
 
   setDisplay = display => {
