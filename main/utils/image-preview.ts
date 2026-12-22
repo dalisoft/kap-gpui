@@ -48,8 +48,8 @@ export const saveSnapshot = async (video: Video, time: number) => {
 
   if (outputPath) {
     await execa(ffmpegPath, [
-      '-i', video.filePath,
       '-ss', time.toString(),
+      '-i', video.filePath,
       '-vframes', '1',
       outputPath
     ]);

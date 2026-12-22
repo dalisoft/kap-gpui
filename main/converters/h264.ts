@@ -101,6 +101,19 @@ const convertToGif = PCancelable.fn(async (options: ConvertOptions, onCancel: PC
   return options.outputPath;
 });
 
+// Seek to the preceding keyframe before decoding. FFmpeg discards frames up
+// to the exact start time when transcoding, including for audio.
+const trimmedInput = (options: ConvertOptions, trim: boolean) => trim ? [
+  '-ss',
+  options.startTime.toString(),
+  '-i',
+  options.inputPath,
+  '-t',
+  (options.endTime - options.startTime).toString(),
+  '-s',
+  `${makeEven(options.width)}x${makeEven(options.height)}`
+] : ['-i', options.inputPath];
+
 // eslint-disable-next-line @typescript-eslint/promise-function-async
 const convertToMp4 = (options: ConvertOptions) => convert(options.outputPath, {
   onProgress: (progress, estimate) => {
@@ -109,22 +122,11 @@ const convertToMp4 = (options: ConvertOptions) => convert(options.outputPath, {
   startTime: options.startTime,
   endTime: options.endTime
 }, conditionalArgs(
-  '-i', options.inputPath,
+  trimmedInput(options, options.shouldCrop || !areDimensionsEven(options)),
   '-r', options.fps.toString(),
   {
     args: ['-an'],
     if: options.shouldMute
-  },
-  {
-    args: [
-      '-s',
-      `${makeEven(options.width)}x${makeEven(options.height)}`,
-      '-ss',
-      options.startTime.toString(),
-      '-to',
-      options.endTime.toString()
-    ],
-    if: options.shouldCrop || !areDimensionsEven(options)
   },
   options.outputPath
 ));
@@ -272,10 +274,7 @@ export const crop = (options: ConvertOptions) => convert(options.outputPath, {
   startTime: options.startTime,
   endTime: options.endTime
 }, conditionalArgs(
-  '-i', options.inputPath,
-  '-s', `${makeEven(options.width)}x${makeEven(options.height)}`,
-  '-ss', options.startTime.toString(),
-  '-to', options.endTime.toString(),
+  trimmedInput(options, true),
   options.outputPath
 ));
 
