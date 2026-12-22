@@ -22,6 +22,8 @@ interface Settings {
   highlightClicks: boolean;
   record60fps: boolean;
   loopExports: boolean;
+  hardwareDecode: boolean;
+  exportEncoder: 'software' | 'hardware';
   recordKeyboardShortcut: boolean;
   recordAudio: boolean;
   audioInputDeviceId?: string;
@@ -61,6 +63,15 @@ export const settings = new Store<Settings>({
     record60fps: {
       type: 'boolean',
       default: false
+    },
+    exportEncoder: {
+      type: 'string',
+      enum: ['software', 'hardware'],
+      default: 'hardware'
+    },
+    hardwareDecode: {
+      type: 'boolean',
+      default: process.arch === 'arm64'
     },
     loopExports: {
       type: 'boolean',

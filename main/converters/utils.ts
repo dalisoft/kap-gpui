@@ -2,6 +2,7 @@ import moment from 'moment';
 import prettyMilliseconds from 'pretty-ms';
 
 export interface ConvertOptions {
+  exportEncoder?: 'software' | 'hardware';
   inputPath: string;
   outputPath: string;
   shouldCrop: boolean;

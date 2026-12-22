@@ -9,6 +9,7 @@ import {notify} from './utils/notifications';
 import PCancelable from 'p-cancelable';
 import prettyBytes from 'pretty-bytes';
 import TypedEventEmitter from 'typed-emitter';
+import {settings} from './common/settings';
 
 const plist = require('plist');
 
@@ -34,7 +35,7 @@ export default class Conversion extends (EventEmitter as new () => TypedEventEmi
   constructor(
     public readonly video: Video,
     public readonly format: Format,
-    public readonly options: ConversionOptions
+    public readonly options: ConversionOptions & {exportEncoder?: 'software' | 'hardware'}
   ) {
     // eslint-disable-next-line constructor-super
     super();
@@ -53,13 +54,16 @@ export default class Conversion extends (EventEmitter as new () => TypedEventEmi
   }
 
   static getOrCreate(video: Video, format: Format, options: ConversionOptions) {
+    // Never reuse a software export after the user switches to hardware or vice versa.
+    const effectiveOptions = format === Format.mp4 || format === Format.hevc ?
+      {...options, exportEncoder: settings.get('exportEncoder', 'hardware')} : options;
     const id = hash({
       filePath: video.filePath,
       format,
-      options
+      options: effectiveOptions
     });
 
-    return this.fromId(id) ?? new Conversion(video, format, options);
+    return this.fromId(id) ?? new Conversion(video, format, effectiveOptions);
   }
 
   copy = () => {

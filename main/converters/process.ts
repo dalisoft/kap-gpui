@@ -25,6 +25,9 @@ const modes = new Map([
 ]);
 
 export interface ProcessOptions {
+  hardwareEncoder?: 'hevc' | 'h264';
+  softwareEncoderArgs?: string[];
+  hardwareDecode?: boolean;
   shouldTrack?: boolean;
   startTime?: number;
   endTime?: number;
@@ -58,45 +61,61 @@ const createProcess = (mode: Mode) => {
     };
 
     return new PCancelable<string>((resolve, reject, onCancel) => {
-      const runner = execa(program, args);
-      const conversionStartTime = Date.now();
+      let canceled = false;
+      let runner: execa.ExecaChildProcess;
+      const durationMs = moment.duration(endTime - startTime, 'seconds').asMilliseconds();
 
       onCancel(() => {
+        canceled = true;
         trackConversionEvent('canceled');
         runner.kill();
       });
 
-      const durationMs = moment.duration(endTime - startTime, 'seconds').asMilliseconds();
+      const decode = mode === Mode.convert && options.hardwareDecode && process.platform === 'darwin' && process.arch === 'arm64' && settings.get('hardwareDecode', true);
+      const encode = process.platform === 'darwin' && options.hardwareEncoder;
+      const run = (useDecode = decode, useEncode = encode, retry = false) => {
+        // Only Kap-owned temporary outputs opt in. A failed decode can leave a partial file.
+        // FFmpeg can otherwise continue after a failed frame and report success.
+        // Stop at the first decode error so the software retry gets every frame.
+        const flags = retry ? ['-y'] : (useDecode ? ['-xerror', '-hwaccel', 'videotoolbox'] : []);
+        const encoderArgs = useEncode ?
+          ['-c:v', `${useEncode}_videotoolbox`, '-allow_sw', '0', '-q:v', '50', '-g', '250'] :
+          options.softwareEncoderArgs;
+        const command = encoderArgs ? [...args.slice(0, -1), ...encoderArgs, outputPath] : args;
+        const conversionStartTime = Date.now();
+        runner = execa(program, [...flags, ...command]);
+        runner.stderr?.setEncoding('utf8');
+        runner.stderr?.on('data', data => {
+          const progressData = extractProgressFromStderr(data, conversionStartTime, durationMs);
+          if (!canceled && progressData) {
+            onProgress?.(progressData.progress, progressData.estimate);
+          }
+        });
 
-      let stderr = '';
-      runner.stderr?.setEncoding('utf8');
-      runner.stderr?.on('data', data => {
-        stderr += data;
+        runner.then(() => {
+          if (canceled) {
+            return;
+          }
 
-        const progressData = extractProgressFromStderr(data, conversionStartTime, durationMs);
-
-        if (progressData) {
-          onProgress?.(progressData.progress, progressData.estimate);
-        }
-      });
-
-      const failWithError = (reason: unknown) => {
-        trackConversionEvent('failed');
-        reject(reason);
-      };
-
-      runner.on('error', failWithError);
-
-      runner.on('exit', code => {
-        if (code === 0) {
           trackConversionEvent('completed');
           resolve(outputPath);
-        } else {
-          failWithError(new Error(`${program} exited with code: ${code ?? 0}\n\n${stderr}`));
-        }
-      });
+        }, error => {
+          if (canceled) {
+            return;
+          }
 
-      runner.catch(failWithError);
+          if ((useDecode || useEncode) && error.exitCode !== undefined) {
+            // A source can fail hardware decoding even when hardware encoding works.
+            run(false, useDecode ? useEncode : false, true);
+            return;
+          }
+
+          trackConversionEvent('failed');
+          reject(error);
+        });
+      };
+
+      run();
     });
   };
 };

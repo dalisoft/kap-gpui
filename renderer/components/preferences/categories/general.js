@@ -42,6 +42,8 @@ class General extends React.Component {
       record60fps,
       enableShortcuts,
       loopExports,
+      hardwareDecode,
+      exportEncoder,
       toggleSetting,
       toggleRecordAudio,
       audioInputDeviceId,
@@ -189,6 +191,26 @@ class General extends React.Component {
           <Button tabIndex={tabIndex} title="Choose" onClick={pickKapturesDir}/>
         </Item>
         <Item
+          key="exportEncoder"
+          title="Hardware video encoding"
+          subtitle="Speed up H.264 and HEVC exports. Leave off for smaller files."
+        >
+          <Switch
+            tabIndex={tabIndex}
+            checked={exportEncoder === 'hardware'}
+            onClick={() => toggleSetting('exportEncoder', exportEncoder === 'hardware' ? 'software' : 'hardware')}
+          />
+        </Item>
+        {process.arch === 'arm64' && (
+          <Item
+            key="hardwareDecode"
+            title="Hardware video decoding"
+            subtitle="Use Apple Silicon to read video for H.264 and HEVC exports and cropping. This can reduce CPU use."
+          >
+            <Switch tabIndex={tabIndex} checked={hardwareDecode} onClick={() => toggleSetting('hardwareDecode')}/>
+          </Item>
+        )}
+        <Item
           key="lossyCompression"
           parentItem
           title="Lossy GIF compression"
@@ -220,6 +242,8 @@ General.propTypes = {
   openOnStartup: PropTypes.bool,
   allowAnalytics: PropTypes.bool,
   loopExports: PropTypes.bool,
+  hardwareDecode: PropTypes.bool,
+  exportEncoder: PropTypes.oneOf(['software', 'hardware']),
   pickKapturesDir: PropTypes.elementType.isRequired,
   setOpenOnStartup: PropTypes.elementType.isRequired,
   updateShortcut: PropTypes.elementType.isRequired,
@@ -244,6 +268,8 @@ export default connect(
     openOnStartup,
     allowAnalytics,
     loopExports,
+    hardwareDecode,
+    exportEncoder,
     category,
     lossyCompression,
     shortcuts,
@@ -260,6 +286,8 @@ export default connect(
     openOnStartup,
     allowAnalytics,
     loopExports,
+    hardwareDecode,
+    exportEncoder,
     category,
     lossyCompression,
     shortcuts,

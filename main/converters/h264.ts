@@ -116,6 +116,8 @@ const trimmedInput = (options: ConvertOptions, trim: boolean) => trim ? [
 
 // eslint-disable-next-line @typescript-eslint/promise-function-async
 const convertToMp4 = (options: ConvertOptions) => convert(options.outputPath, {
+  hardwareEncoder: options.exportEncoder === 'hardware' ? 'h264' : undefined,
+  hardwareDecode: true,
   onProgress: (progress, estimate) => {
     options.onProgress('Converting', progress, estimate);
   },
@@ -208,6 +210,9 @@ const convertToAv1 = (options: ConvertOptions) => convert(options.outputPath, {
 
 // eslint-disable-next-line @typescript-eslint/promise-function-async
 const convertToHevc = (options: ConvertOptions) => convert(options.outputPath, {
+  hardwareEncoder: options.exportEncoder === 'hardware' ? 'hevc' : undefined,
+  hardwareDecode: true,
+  softwareEncoderArgs: ['-c:v', 'libx265', '-preset', 'medium'],
   onProgress: (progress, estimate) => {
     options.onProgress('Converting', progress, estimate);
   },
@@ -216,9 +221,7 @@ const convertToHevc = (options: ConvertOptions) => convert(options.outputPath, {
 }, conditionalArgs(
   '-i', options.inputPath,
   '-r', options.fps.toString(),
-  '-c:v', 'libx265',
   '-c:a', 'libopus',
-  '-preset', 'medium',
   '-tag:v', 'hvc1', // Metadata for macOS
   {
     args: ['-an'],
@@ -268,6 +271,7 @@ const convertToApng = (options: ConvertOptions) => convert(options.outputPath, {
 
 // eslint-disable-next-line @typescript-eslint/promise-function-async
 export const crop = (options: ConvertOptions) => convert(options.outputPath, {
+  hardwareDecode: true,
   onProgress: (progress, estimate) => {
     options.onProgress('Cropping', progress, estimate);
   },

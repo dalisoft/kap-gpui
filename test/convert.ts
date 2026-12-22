@@ -22,8 +22,10 @@ mockImport('../common/analytics', 'analytics');
 mockImport('../plugins/service-context', 'service-context');
 mockImport('../plugins', 'plugins');
 const {settings} = mockImport('../common/settings', 'settings');
+mockImport('./common/settings', 'settings');
 
 import {convertTo} from '../main/converters';
+import Conversion from '../main/conversion';
 import {ConvertOptions} from '../main/converters/utils';
 
 test.afterEach.always(t => {
@@ -43,6 +45,69 @@ const convert = async (format: Format, options: SetOptional<Except<ConvertOption
 };
 
 // MP4
+
+test('changing the export encoder invalidates cached video exports', t => {
+  const video = {filePath: input} as any;
+  const options = {width: 960, height: 540, fps: 30, startTime: 0, endTime: 1, shouldMute: true, shouldCrop: true};
+  const hardware = Conversion.getOrCreate(video, Format.hevc, options);
+  t.is(hardware.options.exportEncoder, 'hardware');
+  settings.setMock('exportEncoder', 'software');
+  try {
+    const software = Conversion.getOrCreate(video, Format.hevc, options);
+    t.not(hardware.id, software.id);
+    t.is(software.options.exportEncoder, 'software');
+    t.is(Conversion.getOrCreate(video, Format.hevc, options), software);
+  } finally {
+    settings.setMock('exportEncoder', undefined);
+  }
+});
+
+for (const format of [Format.mp4, Format.hevc]) {
+  test(`${format}: hardware preference retains the requested codec and trim`, async t => {
+    t.context.outputPath = await convert(format, {
+      inputPath: input,
+      exportEncoder: 'hardware',
+      fps: 30,
+      width: 960,
+      height: 540,
+      startTime: 1,
+      endTime: 3,
+      shouldCrop: true
+    });
+    const meta = await getVideoMetadata(t.context.outputPath);
+    t.is(meta.encoding, format === Format.mp4 ? 'h264' : 'hevc');
+    t.true(almostEquals(meta.duration, 2));
+    t.deepEqual(meta.size, {width: 960, height: 540});
+    t.false(meta.hasAudio);
+  });
+}
+
+for (const format of [Format.mp4, Format.hevc]) {
+  test(`${format}: hardware decode preference preserves the software export`, async t => {
+    const options = {
+      inputPath: input,
+      fps: 30,
+      width: 960,
+      height: 540,
+      startTime: 5,
+      endTime: 7,
+      shouldCrop: true
+    };
+    settings.setMock('hardwareDecode', false);
+    try {
+      t.context.outputPath = await convert(format, options);
+      settings.setMock('hardwareDecode', undefined);
+      const accelerated = await convert(format, options);
+      try {
+        t.true(fs.readFileSync(accelerated).equals(fs.readFileSync(t.context.outputPath)));
+      } finally {
+        fs.unlinkSync(accelerated);
+      }
+    } finally {
+      settings.setMock('hardwareDecode', undefined);
+    }
+  });
+}
 
 test('mp4: retina with sound', async t => {
   const onProgress = sinon.fake();
