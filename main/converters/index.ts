@@ -13,11 +13,13 @@ import {settings} from '../common/settings';
 import {Except} from 'type-fest';
 
 const converters = new Map([
-  [Encoding.h264, h264Converters]
+  [Encoding.h264, h264Converters],
+  [Encoding.hevc, h264Converters]
 ]);
 
 const croppingHandlers = new Map([
-  [Encoding.h264, h264Crop]
+  [Encoding.h264, h264Crop],
+  [Encoding.hevc, h264Crop]
 ]);
 
 // eslint-disable-next-line @typescript-eslint/promise-function-async
