@@ -19,7 +19,7 @@
     "test:main": "TS_NODE_PROJECT=test/tsconfig.json ava",
     "test:ci": "yarn test:main --tap | tap-xunit > ~/reports/ava.xml",
     "test": "yarn lint && yarn test:main",
-    "start": "tsc && run-electron .",
+    "start": "tsc && env -u ELECTRON_RUN_AS_NODE run-electron .",
     "build-main": "tsc",
     "build-renderer": "next build renderer && next export renderer",
     "build": "yarn build-main && yarn build-renderer",
