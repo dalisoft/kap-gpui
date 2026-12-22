@@ -11,7 +11,7 @@ export const shortcuts = {
 };
 
 const shortcutSchema = {
-  type: 'string',
+  type: 'string' as const,
   default: ''
 };
 
@@ -116,8 +116,7 @@ export const settings = new Store<Settings>({
     },
     shortcuts: {
       type: 'object',
-      // eslint-disable-next-line unicorn/no-array-reduce
-      properties: Object.keys(shortcuts).reduce((acc, key) => ({...acc, [key]: shortcutSchema}), {}),
+      properties: Object.fromEntries(Object.keys(shortcuts).map(key => [key, shortcutSchema])),
       default: {}
     },
     version: {
