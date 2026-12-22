@@ -9,6 +9,10 @@ const copyFileReferencesToClipboard = (filePaths: string[]) => {
 
 const action = async (context: ShareServiceContext) => {
   const filePath = await context.filePath();
+  if (context.isCanceled) {
+    return;
+  }
+
   copyFileReferencesToClipboard([filePath]);
   context.notify(`The ${context.prettyFormat} has been copied to the clipboard`);
 };
@@ -18,7 +22,10 @@ const copyToClipboard = {
   formats: [
     'gif',
     'apng',
-    'mp4'
+    'mp4',
+    'webm',
+    'av1',
+    'hevc'
   ],
   action
 };
