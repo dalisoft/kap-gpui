@@ -1,31 +1,39 @@
 import {systemPreferences, shell, dialog, app} from 'electron';
-const {hasScreenCapturePermission, hasPromptedForPermission} = require('mac-screen-capture-permissions');
 const {ensureDockIsShowing} = require('../utils/dock');
 
 let isDialogShowing = false;
 
 const promptSystemPreferences = (options: {message: string; detail: string; systemPreferencesPath: string}) => async ({hasAsked}: {hasAsked?: boolean} = {}) => {
-  if (hasAsked || isDialogShowing) {
+  if (isDialogShowing) {
+    // A menu bar click can arrive while the alert is behind another app.
+    app.focus({steal: true});
+    return false;
+  }
+
+  if (hasAsked) {
     return false;
   }
 
   isDialogShowing = true;
-  await ensureDockIsShowing(async () => {
-    const {response} = await dialog.showMessageBox({
-      type: 'warning',
-      buttons: ['Open System Preferences', 'Cancel'],
-      defaultId: 0,
-      message: options.message,
-      detail: options.detail,
-      cancelId: 1
-    });
-    isDialogShowing = false;
+  try {
+    await ensureDockIsShowing(async () => {
+      app.focus({steal: true});
+      const {response} = await dialog.showMessageBox({
+        type: 'warning',
+        buttons: ['Open System Settings', 'Cancel'],
+        defaultId: 0,
+        message: options.message,
+        detail: options.detail,
+        cancelId: 1
+      });
 
-    if (response === 0) {
-      await openSystemPreferences(options.systemPreferencesPath);
-      app.quit();
-    }
-  });
+      if (response === 0) {
+        await openSystemPreferences(options.systemPreferencesPath);
+      }
+    });
+  } finally {
+    isDialogShowing = false;
+  }
 
   return false;
 };
@@ -38,7 +46,7 @@ const getMicrophoneAccess = () => systemPreferences.getMediaAccessStatus('microp
 
 const microphoneFallback = promptSystemPreferences({
   message: 'Kap cannot access the microphone.',
-  detail: 'Kap requires microphone access to be able to record audio. You can grant this in the System Preferences. Afterwards, launch Kap for the changes to take effect.',
+  detail: 'Allow Kap to use the microphone in System Settings, then try again.',
   systemPreferencesPath: 'Privacy_Microphone'
 });
 
@@ -66,24 +74,43 @@ export const hasMicrophoneAccess = () => getMicrophoneAccess() === 'granted';
 
 // Screen Capture (10.15 and newer)
 
-const screenCaptureFallback = promptSystemPreferences({
-  message: 'Kap cannot record the screen.',
-  detail: 'Kap requires screen capture access to be able to record the screen. You can grant this in the System Preferences. Afterwards, launch Kap for the changes to take effect.',
-  systemPreferencesPath: 'Privacy_ScreenCapture'
-});
+type ScreenAccess = (request: boolean) => boolean;
+const screenAccess: ScreenAccess = request => require('../screen-access.node')(request);
 
-export const ensureScreenCapturePermissions = (fallback = screenCaptureFallback) => {
-  const hadAsked = hasPromptedForPermission();
+let permissionTimer: NodeJS.Timeout | undefined;
 
-  const hasAccess = hasScreenCapturePermission();
+export const cancelScreenAccessWait = () => {
+  if (permissionTimer) {
+    clearInterval(permissionTimer);
+    permissionTimer = undefined;
+  }
+};
 
-  if (hasAccess) {
+export const ensureScreenCapturePermissions = (closeOverlay: () => void, reopenOverlay: () => void, access = screenAccess) => {
+  cancelScreenAccessWait();
+  if (access(false)) {
     return true;
   }
 
-  fallback({hasAsked: !hadAsked});
+  closeOverlay();
+  if (!access(true)) {
+    openSystemPreferences('Privacy_ScreenCapture').catch(() => {
+      dialog.showErrorBox('Could not open System Settings', 'Allow Kap in Privacy & Security → Screen & System Audio Recording. If prompted, choose Quit & Reopen.');
+    });
+  }
+
+  // Some macOS versions apply the grant immediately. Others require Quit &
+  // Reopen. Stop polling if the user leaves Settings without granting access.
+  const deadline = Date.now() + 120_000;
+  permissionTimer = setInterval(() => {
+    if (access(false)) {
+      cancelScreenAccessWait();
+      reopenOverlay();
+    } else if (Date.now() >= deadline) {
+      cancelScreenAccessWait();
+    }
+  }, 1000);
+
+  // Never begin a recording after the user has switched to Settings.
   return false;
 };
-
-export const hasScreenCaptureAccess = () => hasScreenCapturePermission();
-

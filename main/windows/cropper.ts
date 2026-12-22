@@ -4,7 +4,7 @@ import {BrowserWindow, systemPreferences, dialog, screen, Display, app} from 'el
 import delay from 'delay';
 
 import {settings} from '../common/settings';
-import {hasMicrophoneAccess, ensureMicrophonePermissions, openSystemPreferences, ensureScreenCapturePermissions} from '../common/system-permissions';
+import {cancelScreenAccessWait, hasMicrophoneAccess, ensureMicrophonePermissions, openSystemPreferences} from '../common/system-permissions';
 import {loadRoute, onRendererReady} from '../utils/routes';
 import {MacWindow} from '../utils/windows';
 
@@ -84,12 +84,9 @@ const openCropper = (display: Display, activeDisplayId?: number) => {
 };
 
 const openCropperWindow = async () => {
+  cancelScreenAccessWait();
   closeAllCroppers();
   if (windowManager.editor?.areAnyBlocking()) {
-    return;
-  }
-
-  if (!ensureScreenCapturePermissions()) {
     return;
   }
 
@@ -228,6 +225,7 @@ const setRecordingCroppers = () => {
 const isCropperOpen = () => isOpen;
 
 app.on('before-quit', closeAllCroppers);
+app.on('before-quit', cancelScreenAccessWait);
 
 app.on('browser-window-created', () => {
   if (!isCropperOpen()) {

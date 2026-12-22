@@ -2,6 +2,7 @@ import {windowManager} from './windows/manager';
 import {setRecordingTray, setPausedTray, disableTray, resetTray} from './tray';
 import {setCropperShortcutAction} from './global-accelerators';
 import {settings} from './common/settings';
+import {ensureScreenCapturePermissions} from './common/system-permissions';
 import {track} from './common/analytics';
 import {plugins} from './plugins';
 import {getAudioDevices, getSelectedInputDeviceId} from './utils/devices';
@@ -70,6 +71,15 @@ const cleanup = async () => {
 
 export const startRecording = async (options: StartRecordingOptions) => {
   if (past) {
+    return;
+  }
+
+  // The selection overlay runs above system dialogs. Dismiss it if macOS
+  // needs the user to approve capture before we start the recorder.
+  if (!ensureScreenCapturePermissions(
+    () => windowManager.cropper?.close(),
+    () => windowManager.cropper?.open()
+  )) {
     return;
   }
 

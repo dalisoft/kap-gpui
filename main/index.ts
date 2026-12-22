@@ -1,4 +1,6 @@
 import {app} from 'electron';
+import fs from 'fs';
+import path from 'path';
 import {is, enforceMacOSAppLocation} from 'electron-util';
 import log from 'electron-log';
 import {autoUpdater} from 'electron-updater';
@@ -9,14 +11,12 @@ import './utils/sentry';
 
 require('electron-timber').hookConsole({main: true, renderer: true});
 
-import {settings} from './common/settings';
 import {plugins} from './plugins';
 import {initializeTray} from './tray';
 import {initializeDevices} from './utils/devices';
 import {initializeAnalytics, track} from './common/analytics';
 import {initializeGlobalAccelerators} from './global-accelerators';
 import {openFiles} from './utils/open-files';
-import {hasMicrophoneAccess, ensureScreenCapturePermissions} from './common/system-permissions';
 import {handleDeepLink} from './utils/deep-linking';
 import {hasActiveRecording, cleanPastRecordings} from './recording-history';
 import {setupRemoteStates} from './remote-states';
@@ -75,6 +75,7 @@ const checkForUpdates = () => {
   setInterval(checkForUpdates, toMilliseconds({hours: 1}));
 
   checkForUpdates();
+
   return true;
 };
 
@@ -91,8 +92,11 @@ const checkForUpdates = () => {
   app.dock.hide();
   app.setAboutPanelOptions({copyright: 'Copyright © Wulkano'});
 
-  // Ensure the app is in the Applications folder
-  enforceMacOSAppLocation();
+  // Local directory builds can run alongside an installed release.
+  const hasUpdater = !is.development && fs.existsSync(path.join(process.resourcesPath, 'app-update.yml'));
+  if (hasUpdater) {
+    enforceMacOSAppLocation();
+  }
 
   await prepareNext('./renderer');
 
@@ -114,14 +118,21 @@ const checkForUpdates = () => {
     hasActiveRecording();
   } else if (
     !(await hasActiveRecording()) &&
-    !app.getLoginItemSettings().wasOpenedAtLogin &&
-    ensureScreenCapturePermissions() &&
-    (!settings.get('recordAudio') || hasMicrophoneAccess())
+    !app.getLoginItemSettings().wasOpenedAtLogin
   ) {
-    windowManager.cropper?.open();
+    // Selecting an area doesn't require screen recording permission.
+    await windowManager.cropper?.open();
   }
 
-  checkForUpdates();
+  app.on('activate', (_event, hasVisibleWindows) => {
+    if (!hasVisibleWindows && !windowManager.cropper?.isOpen()) {
+      windowManager.cropper?.open();
+    }
+  });
+
+  if (hasUpdater) {
+    checkForUpdates();
+  }
 })();
 
 app.on('window-all-closed', (event: any) => {
