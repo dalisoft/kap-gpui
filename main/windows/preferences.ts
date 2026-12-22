@@ -1,9 +1,7 @@
 import {BrowserWindow} from 'electron';
-import {promisify} from 'util';
-import pEvent from 'p-event';
 
 import {ipcMain as ipc} from 'electron-better-ipc';
-import {loadRoute} from '../utils/routes';
+import {loadRoute, onRendererReady} from '../utils/routes';
 import {track} from '../common/analytics';
 import {windowManager} from './manager';
 
@@ -51,18 +49,24 @@ const openPrefsWindow = async (options?: PreferencesWindowOptions) => {
     prefsWindow = undefined;
   });
 
-  loadRoute(prefsWindow, 'preferences');
-
-  await pEvent(prefsWindow.webContents, 'did-finish-load');
+  const window = prefsWindow;
+  await new Promise<void>(resolve => {
+    onRendererReady(window, resolve);
+    loadRoute(window, 'preferences');
+  });
 
   if (options) {
     ipc.callRenderer(prefsWindow, 'options', options);
   }
 
-  ipc.callRenderer(prefsWindow, 'mount');
-
-  // @ts-expect-error
-  await promisify(ipc.answerRenderer)('preferences-ready');
+  await new Promise<void>(resolve => {
+    const unsubscribe = ipc.answerRenderer(window, 'preferences-ready', () => {
+      unsubscribe();
+      resolve();
+    });
+    window.once('closed', unsubscribe);
+    ipc.callRenderer(window, 'mount');
+  });
 
   prefsWindow.show();
   return prefsWindow;

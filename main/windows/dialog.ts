@@ -2,7 +2,7 @@
 
 import {BrowserWindow, Rectangle} from 'electron';
 import {ipcMain as ipc} from 'electron-better-ipc';
-import {loadRoute} from '../utils/routes';
+import {loadRoute, onRendererReady} from '../utils/routes';
 import {windowManager} from './manager';
 
 const DIALOG_MIN_WIDTH = 420;
@@ -89,7 +89,7 @@ const showDialog = async (options: DialogOptions) => new Promise<number | void>(
     resolve(value);
   };
 
-  dialogWindow.webContents.on('did-finish-load', async () => {
+  onRendererReady(dialogWindow, async () => {
     await updateUi(options);
     dialogWindow.show();
   });

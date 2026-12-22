@@ -4,7 +4,7 @@ import {BrowserWindow} from 'electron';
 import {ipcMain as ipc} from 'electron-better-ipc';
 import pEvent from 'p-event';
 
-import {loadRoute} from '../utils/routes';
+import {loadRoute, onRendererReady} from '../utils/routes';
 import {windowManager} from './manager';
 
 const openConfigWindow = async (pluginName: string) => {
@@ -30,7 +30,7 @@ const openConfigWindow = async (pluginName: string) => {
 
   loadRoute(configWindow, 'config');
 
-  configWindow.webContents.on('did-finish-load', async () => {
+  onRendererReady(configWindow, async () => {
     await ipc.callRenderer(configWindow, 'plugin', pluginName);
     configWindow.show();
   });
@@ -60,7 +60,7 @@ const openEditorConfigWindow = async (pluginName: string, serviceTitle: string, 
 
   loadRoute(configWindow, 'config');
 
-  configWindow.webContents.on('did-finish-load', async () => {
+  onRendererReady(configWindow, async () => {
     await ipc.callRenderer(configWindow, 'edit-service', {pluginName, serviceTitle});
     configWindow.show();
   });

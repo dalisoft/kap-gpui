@@ -5,7 +5,7 @@ import delay from 'delay';
 
 import {settings} from '../common/settings';
 import {hasMicrophoneAccess, ensureMicrophonePermissions, openSystemPreferences, ensureScreenCapturePermissions} from '../common/system-permissions';
-import {loadRoute} from '../utils/routes';
+import {loadRoute, onRendererReady} from '../utils/routes';
 import {MacWindow} from '../utils/windows';
 
 const croppers = new Map<number, BrowserWindow>();
@@ -52,11 +52,9 @@ const openCropper = (display: Display, activeDisplayId?: number) => {
     }
   });
 
-  loadRoute(cropper, 'cropper');
-
   cropper.setAlwaysOnTop(true, 'screen-saver', 1);
 
-  cropper.webContents.on('did-finish-load', () => {
+  onRendererReady(cropper, () => {
     const isActive = activeDisplayId === id;
     const displayInfo = {
       isActive,
@@ -81,6 +79,7 @@ const openCropper = (display: Display, activeDisplayId?: number) => {
 
   cropper.on('closed', closeAllCroppers);
   croppers.set(id, cropper);
+  loadRoute(cropper, 'cropper');
   return cropper;
 };
 
@@ -138,7 +137,8 @@ const openCropperWindow = async () => {
     cropper.showInactive();
   }
 
-  croppers.get(activeDisplayId)?.focus();
+  app.focus({steal: true});
+  croppers.get(activeDisplayId)?.show();
 
   // Electron typing issue, this should be marked as returning a number
   notificationId = (systemPreferences as any).subscribeWorkspaceNotification('NSWorkspaceActiveSpaceDidChangeNotification', () => {
