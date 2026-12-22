@@ -3,19 +3,21 @@ import VideoControlsContainer from '../video-controls-container';
 import VideoMetadataContainer from '../video-metadata-container';
 
 import formatTime from '../../../utils/format-time';
+import GifSize from './gif-size';
+import OptionsContainer from '../options-container';
 
 const RightControls = () => {
   const {isMuted, mute, unmute} = VideoControlsContainer.useContainer();
   const {hasAudio, duration} = VideoMetadataContainer.useContainer();
 
-  // FIXME
-  const format = 'mp4';
+  const {format} = OptionsContainer.useContainer();
 
   const canUnmute = !['gif', 'apng'].includes(format) && hasAudio;
   const unmuteColor = canUnmute ? '#fff' : 'rgba(255, 255, 255, 0.40)';
 
   return (
     <div className="container">
+      <GifSize/>
       <div className="time">{formatTime(duration)}</div>
       <div className="mute">
         {
@@ -26,6 +28,7 @@ const RightControls = () => {
       </div>
       <style jsx>{`
             .container {
+              position: relative;
               display: flex;
               width: 100%;
               align-items: center;
