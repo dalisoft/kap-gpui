@@ -240,8 +240,12 @@ pub(crate) fn indexed_streams(
     let mut args: Vec<_> = ["-v", "error", "-of", "json", "-show_entries"]
         .map(OsString::from)
         .into();
-    args.push("format=format_name,nb_streams".into());
-    args.push(input.into());
+    // `-i`, or a name that starts with a dash would be read as an option.
+    args.extend([
+        "format=format_name,nb_streams".into(),
+        "-i".into(),
+        input.into(),
+    ]);
     let mut json = String::new();
     run(
         &Job {
