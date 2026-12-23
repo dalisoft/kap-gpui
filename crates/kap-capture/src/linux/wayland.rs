@@ -360,6 +360,9 @@ fn record_args(
              pixel-aspect-ratio=1/1,colorimetry=bt709"
         ),
         "!",
+        // Lets the encoder work on one frame while the next is converted.
+        "queue",
+        "!",
         "x264enc",
         "speed-preset=ultrafast",
         "tune=zerolatency",
