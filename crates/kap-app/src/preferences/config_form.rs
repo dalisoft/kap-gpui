@@ -5,19 +5,20 @@ use crate::{
     state::AppState,
     ui::{
         catalog::Catalog,
+        controls::{self, Item, Switch},
+        icons::icon,
         shortcut_input::{ShortcutChanged, ShortcutInput},
+        style::{Palette, palette},
         window::background,
     },
 };
-use gpui::{Context, Entity, Render, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable as _, Render, SharedString, Window, div,
+    prelude::*, px, rgb, rgba,
+};
 use gpui_component::{
-    ActiveTheme, Sizable, StyledExt,
-    button::{Button, ButtonVariants},
-    h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
-    switch::Switch,
-    v_flex,
 };
 use kap_plugins::PluginInfo;
 use serde_json::{Map, Value};
@@ -38,6 +39,10 @@ enum Control {
 
 pub struct ConfigForm {
     plugin: String,
+    /// The plugin's page on the web.
+    homepage: Option<String>,
+    /// The service whose settings show.
+    selected: usize,
     services: Vec<Service>,
     values: Map<String, Value>,
     controls: HashMap<String, Control>,
@@ -77,6 +82,7 @@ impl ConfigForm {
                     Err(error) => this.load_error = Some(error.to_string().into()),
                 }
                 this.build_controls(window, cx);
+                this.mark_missing();
                 this.loaded = true;
                 cx.notify();
             },
@@ -84,6 +90,11 @@ impl ConfigForm {
         .detach();
         Self {
             plugin: plugin.name.clone(),
+            homepage: plugin
+                .homepage
+                .clone()
+                .filter(|url| url.starts_with("https://") || url.starts_with("http://")),
+            selected: 0,
             services,
             values: Map::new(),
             controls: HashMap::new(),
@@ -114,16 +125,12 @@ impl ConfigForm {
                     Control::Shortcut(input)
                 }
                 Kind::Text | Kind::Number { .. } | Kind::Color => {
-                    let placeholder = if property.kind == Kind::Color {
-                        "#rrggbb"
-                    } else {
-                        ""
-                    };
-                    let input = cx.new(|cx| {
-                        InputState::new(window, cx)
-                            .placeholder(placeholder)
-                            .default_value(display(value))
-                    });
+                    let mut text = display(value);
+                    // The colour field has its swatch in place of the `#`.
+                    if property.kind == Kind::Color {
+                        text = text.trim_start_matches('#').to_owned();
+                    }
+                    let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
                     cx.subscribe(&input, {
                         let property = property.clone();
                         move |this, input, event, cx| {
@@ -138,6 +145,17 @@ impl ConfigForm {
                 }
             };
             self.controls.insert(property.key, control);
+        }
+    }
+
+    /// Required settings without a value are wrong from the start.
+    fn mark_missing(&mut self) {
+        for property in self.services.iter().flat_map(|service| &service.properties) {
+            let value = self.values.get(&property.key).or(property.default.as_ref());
+            if property.required && display(value).is_empty() {
+                self.errors
+                    .insert(property.key.clone(), "This is required".into());
+            }
         }
     }
 
@@ -191,141 +209,245 @@ impl ConfigForm {
         .detach();
     }
 
-    fn field(&self, property: &Property, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn choices(
+        &self,
+        property: &Property,
+        choices: &[Value],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let key = property.key.clone();
+        let value = self.values.get(&key).or(property.default.as_ref()).cloned();
+        let (this, choices) = (cx.weak_entity(), choices.to_vec());
+        let label = value
+            .as_ref()
+            .map_or("Select".to_owned(), |value| display(Some(value)));
+        controls::select(SharedString::from(format!("config-{key}")), label, true, cx)
+            .dropdown_menu(move |menu, _, _| {
+                choices.iter().fold(menu, |menu, choice| {
+                    let (this, key, choice) = (this.clone(), key.clone(), choice.clone());
+                    menu.item(
+                        PopupMenuItem::new(display(Some(&choice)))
+                            .checked(Some(&choice) == value.as_ref())
+                            .on_click(move |_, _, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.set(key.clone(), choice.clone(), cx);
+                                });
+                            }),
+                    )
+                })
+            })
+    }
+
+    /// A one line field. Colours are a short one with a swatch.
+    fn text_field(
+        input: &Entity<InputState>,
+        property: &Property,
+        failed: bool,
+        colors: &Palette,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let focused = input.read(cx).focus_handle(cx).is_focused(window);
+        let is_color = property.kind == Kind::Color;
+        let border = if focused {
+            colors.kap
+        } else if failed {
+            rgba(0xff3b3033)
+        } else {
+            colors.input_border
+        };
+        let field = Input::new(input)
+            .appearance(false)
+            .aria_label(property.title.clone())
+            .p_0()
+            .text_size(px(12.))
+            .text_color(colors.title);
+        let frame = div()
+            .flex()
+            .items_center()
+            .px(px(8.))
+            .border_1()
+            .border_color(border)
+            .bg(colors.input_bg)
+            .shadow(colors.input_shadow());
+        if is_color {
+            let color = color_value(&input.read(cx).value());
+            return frame
+                .h(px(24.))
+                .rounded(px(4.))
+                .child(
+                    div()
+                        .size(px(10.))
+                        .flex_shrink_0()
+                        .mr(px(8.))
+                        .rounded(px(2.))
+                        .when_some(color, |swatch, color| swatch.bg(rgb(color))),
+                )
+                .child(div().w(px(60.)).child(field))
+                .into_any_element();
+        }
+        frame
+            .w_full()
+            .h(px(32.))
+            .rounded(px(3.))
+            .when(failed, |frame| frame.bg(rgba(0xff3b301a)))
+            .child(field)
+            .into_any_element()
+    }
+
+    fn field(&self, property: &Property, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
         let key = property.key.clone();
         let value = self.values.get(&key).or(property.default.as_ref()).cloned();
         let error = self.errors.get(&key).cloned();
-        let id: SharedString = format!("config-{key}").into();
+        let horizontal = matches!(property.kind, Kind::Boolean | Kind::Color);
         let control = match (&property.kind, self.controls.get(&key)) {
-            (Kind::Boolean, _) => Switch::new(id)
-                .checked(value.as_ref().and_then(Value::as_bool) == Some(true))
-                .accessibility_label(property.title.clone())
-                .on_change(cx.listener(move |this, on: &bool, _, cx| {
-                    this.set(key.clone(), Value::Bool(*on), cx);
-                }))
+            (Kind::Boolean, _) => Switch::new(
+                SharedString::from(format!("config-{key}")),
+                property.title.clone(),
+            )
+            .checked(value.as_ref().and_then(Value::as_bool) == Some(true))
+            .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                this.set(key.clone(), Value::Bool(*on), cx);
+            }))
+            .into_any_element(),
+            (Kind::Choice(choices), _) => div()
+                .mt(px(8.))
+                .w_full()
+                .child(self.choices(property, choices, cx))
                 .into_any_element(),
-            (Kind::Choice(choices), _) => {
-                let (this, choices) = (cx.weak_entity(), choices.clone());
-                let label = value
-                    .as_ref()
-                    .map_or("Choose…".to_owned(), |value| display(Some(value)));
-                Button::new(id)
-                    .small()
-                    .label(label)
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |menu, _, _| {
-                        choices.iter().fold(menu, |menu, choice| {
-                            let (this, key, choice) = (this.clone(), key.clone(), choice.clone());
-                            menu.item(
-                                PopupMenuItem::new(display(Some(&choice)))
-                                    .checked(Some(&choice) == value.as_ref())
-                                    .on_click(move |_, _, cx| {
-                                        let _ = this.update(cx, |this, cx| {
-                                            this.set(key.clone(), choice.clone(), cx);
-                                        });
-                                    }),
-                            )
-                        })
-                    })
-                    .into_any_element()
+            (_, Some(Control::Input(input))) => {
+                let field = Self::text_field(input, property, error.is_some(), &colors, window, cx);
+                if horizontal {
+                    field
+                } else {
+                    div().mt(px(8.)).w_full().child(field).into_any_element()
+                }
             }
-            (kind, Some(Control::Input(input))) => {
-                let color = (*kind == Kind::Color)
-                    .then(|| color_value(&input.read(cx).value()))
-                    .flatten();
-                h_flex()
-                    .gap_2()
-                    .when(*kind == Kind::Color, |row| {
-                        row.child(
-                            div()
-                                .size(px(24.))
-                                .flex_shrink_0()
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .when_some(color, |swatch, color| swatch.bg(rgb(color))),
-                        )
-                    })
-                    .child(Input::new(input).small().aria_label(property.title.clone()))
-                    .into_any_element()
+            (_, Some(Control::Shortcut(input))) => {
+                div().mt(px(8.)).child(input.clone()).into_any_element()
             }
-            (_, Some(Control::Shortcut(input))) => input.clone().into_any_element(),
             _ => div().into_any_element(),
         };
-        v_flex()
-            .gap_1()
-            .child(
-                h_flex()
-                    .gap_1()
-                    .text_sm()
-                    .child(property.title.clone())
-                    .when(property.required, |title| {
-                        title.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Required"),
-                        )
+        let item = Item::new()
+            .small()
+            .vertical(!horizontal)
+            .title(property.title.clone())
+            .control(control);
+        let item = match &property.description {
+            Some(text) => item.subtitle(text.clone()),
+            None => item,
+        };
+        match error {
+            Some(error) => item.error(error),
+            None => item,
+        }
+        .into_any_element()
+    }
+
+    /// One service: what it says about itself, its settings and two links.
+    fn page(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let service = self.services.get(index);
+        let fields: Vec<_> = service
+            .iter()
+            .flat_map(|service| &service.properties)
+            .map(|property| self.field(property, window, cx))
+            .collect();
+        let link_icon = |name: &str, size: f32| {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(24.))
+                .child(icon(name, px(size)).text_color(colors.kap))
+        };
+        let plugins = AppState::global(cx).plugins.clone();
+        let plugin = self.plugin.clone();
+        let config_file = Item::new()
+            .subtitle("Open config file")
+            .control(link_icon("open-config", 24.))
+            .on_click("config-file", move |_, _, cx| {
+                cx.reveal_path(&plugins.config_file(&plugin))
+            });
+        let config_file = match self.homepage {
+            Some(_) => config_file,
+            None => config_file.last(),
+        };
+        let homepage = self.homepage.clone().map(|url| {
+            Item::new()
+                .last()
+                .subtitle("View plugin on GitHub")
+                .control(link_icon("open-on-github", 20.))
+                .on_click("homepage", move |_, _, cx| cx.open_url(&url))
+        });
+        div()
+            .id(("service", index))
+            .size_full()
+            .overflow_y_scroll()
+            .children(
+                service
+                    .and_then(|service| service.description.clone())
+                    .map(|text| {
+                        div()
+                            .px(px(16.))
+                            .pt(px(16.))
+                            .text_color(colors.subtitle)
+                            .child(text)
                     }),
             )
-            .children(property.description.clone().map(|text| {
+            .children(self.load_error.clone().map(|error| {
                 div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(text)
+                    .px(px(16.))
+                    .pt(px(16.))
+                    .text_color(colors.error)
+                    .child(error)
             }))
-            .child(control)
-            .children(error.map(|error| div().text_xs().text_color(cx.theme().danger).child(error)))
+            .children(fields)
+            .child(config_file)
+            .children(homepage)
+            .into_any_element()
     }
 }
 
 impl Render for ConfigForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut form = v_flex().w_full().p_3().gap_4().rounded(cx.theme().radius);
-        form = form.bg(cx.theme().muted.opacity(0.5));
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = div().flex().flex_col().size_full();
+        // Its settings come in a moment; the original shows nothing until then.
         if !self.loaded {
-            return form.child(div().text_sm().child("Loading…"));
+            return root;
         }
-        if let Some(error) = &self.load_error {
-            form = form.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone()),
-            );
-        }
-        let show_titles = self.services.len() > 1;
-        for service in &self.services {
-            let fields: Vec<_> = service
-                .properties
+        let colors = palette(cx);
+        let count = self.services.len().max(1);
+        let pages: Vec<_> = (0..count)
+            .map(|index| self.page(index, window, cx))
+            .collect();
+        let pages = controls::slider("services", self.selected, pages, window, cx);
+        let root = if count > 1 {
+            let titles: Vec<_> = self
+                .services
                 .iter()
-                .map(|property| self.field(property, cx))
+                .map(|service| service.title.clone())
                 .collect();
-            form = form.child(
-                v_flex()
-                    .gap_3()
-                    .when(show_titles, |section| {
-                        section.child(div().text_sm().font_semibold().child(service.title.clone()))
-                    })
-                    .children(service.description.clone().map(|text| {
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(text)
-                    }))
-                    .children(fields),
-            );
-        }
-        let plugins = AppState::global(cx).plugins.clone();
-        let plugin = self.plugin.clone();
-        form.child(
-            h_flex().child(
-                Button::new("config-file")
-                    .link()
-                    .xsmall()
-                    .label("Show config file")
-                    .on_click(move |_, _, cx| cx.reveal_path(&plugins.config_file(&plugin))),
-            ),
-        )
+            let this = cx.weak_entity();
+            let nav = controls::tabs(
+                "service",
+                &titles,
+                self.selected,
+                36.,
+                move |index, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.selected = index;
+                        cx.notify();
+                    });
+                },
+                cx,
+            )
+            .child(crate::ui::style::line(rgb(0xffffff)).absolute().top_0());
+            root.child(nav).child(controls::tabs_edge(&colors))
+        } else {
+            root
+        };
+        root.child(pages)
     }
 }

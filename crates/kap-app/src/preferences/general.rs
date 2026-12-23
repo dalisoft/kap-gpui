@@ -3,19 +3,18 @@
 use crate::{
     state,
     ui::{
+        controls::{self, Button, Item, Switch},
+        icons::icon,
         shortcut_input::{ShortcutChanged, ShortcutInput},
+        style::palette,
         window::{background, observe_settings},
     },
 };
-use gpui::{Context, Entity, PathPromptOptions, Render, SharedString, Window, div, prelude::*};
+use gpui::{Context, Entity, PathPromptOptions, Render, Window, div, prelude::*, px};
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable, WindowExt,
-    button::Button,
-    h_flex,
+    WindowExt,
     menu::{DropdownMenu, PopupMenuItem},
     notification::Notification,
-    switch::Switch,
-    v_flex,
 };
 use kap_capture::AudioInput;
 use kap_core::{
@@ -23,6 +22,20 @@ use kap_core::{
     settings::Settings,
 };
 use std::path::Path;
+
+fn toggle(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    set: fn(&mut Settings, bool),
+) -> Switch {
+    Switch::new(id, label)
+        .checked(checked)
+        .on_change(move |on, _, cx| {
+            let on = *on;
+            state::update_settings(cx, |settings| set(settings, on));
+        })
+}
 
 pub struct General {
     capabilities: kap_capture::Capabilities,
@@ -64,6 +77,11 @@ pub fn decoding_text(hardware: &Hardware) -> String {
 
 const UNAVAILABLE: &str = "Not available on this device, using software";
 
+/// On macOS the original's description already names the hardware.
+fn hardware_line(text: String) -> Option<String> {
+    (text == UNAVAILABLE || cfg!(not(target_os = "macos"))).then_some(text)
+}
+
 /// `~/Movies/Kaptures` instead of the full path.
 fn tildify(path: &Path) -> String {
     std::env::home_dir()
@@ -72,51 +90,6 @@ fn tildify(path: &Path) -> String {
             Some(Path::new("~").join(rest).display().to_string())
         })
         .unwrap_or_else(|| path.display().to_string())
-}
-
-pub fn row(
-    title: impl Into<SharedString>,
-    description: impl Into<SharedString>,
-    control: impl IntoElement,
-    cx: &gpui::App,
-) -> gpui::Div {
-    h_flex()
-        .w_full()
-        .px_4()
-        .py_2p5()
-        .gap_4()
-        .justify_between()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_0p5()
-                .child(div().text_sm().child(title.into()))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(description.into()),
-                ),
-        )
-        .child(control)
-}
-
-fn toggle(
-    id: &'static str,
-    label: &'static str,
-    checked: bool,
-    set: fn(&mut Settings, bool),
-) -> Switch {
-    Switch::new(id)
-        .checked(checked)
-        .accessibility_label(label)
-        .on_change(move |on, _, cx| {
-            let on = *on;
-            state::update_settings(cx, |settings| set(settings, on));
-        })
 }
 
 impl General {
@@ -185,6 +158,15 @@ impl General {
         .detach();
     }
 
+    /// What the hardware offers, shown where it isn't what the description promises.
+    fn encoder_line(&self) -> Option<String> {
+        hardware_line(encoding_text(self.hardware.as_ref()?))
+    }
+
+    fn decoder_line(&self) -> Option<String> {
+        hardware_line(decoding_text(self.hardware.as_ref()?))
+    }
+
     fn open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dir = state::settings(cx).kaptures_dir.clone();
         background(
@@ -199,210 +181,237 @@ impl General {
         .detach();
     }
 
-    fn microphone_menu(&self, selected: Option<String>) -> impl IntoElement + use<> {
+    fn microphone_select(&self, selected: Option<String>, cx: &gpui::App) -> impl IntoElement {
         let inputs = self.microphones.clone();
+        let default = inputs
+            .iter()
+            .flatten()
+            .find(|input| input.is_default)
+            .map_or("System Default".to_owned(), |input| {
+                format!("System Default ({})", input.name)
+            });
         let label = match (&inputs, &selected) {
             (None, _) => "Looking…".to_owned(),
-            (Some(_), None) => "System default".to_owned(),
+            (Some(inputs), _) if inputs.is_empty() => "No input devices".to_owned(),
+            (Some(_), None) => default.clone(),
             (Some(inputs), Some(id)) => inputs
                 .iter()
                 .find(|input| input.id == *id)
-                .map_or("Not connected".to_owned(), |input| input.name.clone()),
+                .map_or("Select Device".to_owned(), |input| input.name.clone()),
         };
-        Button::new("microphone")
-            .small()
-            .label(label)
-            .dropdown_caret(true)
-            .disabled(inputs.is_none())
-            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
-                let item = |label: String, id: Option<String>| {
-                    PopupMenuItem::new(label)
-                        .checked(id == selected)
-                        .on_click(move |_, _, cx| {
-                            let id = id.clone();
-                            state::update_settings(cx, |settings| {
-                                settings.audio_input_device_id = id;
-                            });
-                        })
-                };
-                inputs.iter().flatten().fold(
-                    menu.item(item("System default".into(), None)),
-                    |menu, input| {
-                        let name = if input.is_default {
-                            format!("{} (default)", input.name)
-                        } else {
-                            input.name.clone()
-                        };
-                        menu.item(item(name, Some(input.id.clone())))
-                    },
-                )
-            })
+        controls::select("microphone", label, false, cx).dropdown_menu(move |menu, _, _| {
+            let item = |label: String, id: Option<String>| {
+                PopupMenuItem::new(label)
+                    .checked(id == selected)
+                    .on_click(move |_, _, cx| {
+                        let id = id.clone();
+                        state::update_settings(cx, |settings| {
+                            settings.audio_input_device_id = id;
+                        });
+                    })
+            };
+            match &inputs {
+                Some(inputs) if !inputs.is_empty() => inputs
+                    .iter()
+                    .fold(menu.item(item(default.clone(), None)), |menu, input| {
+                        menu.item(item(input.name.clone(), Some(input.id.clone())))
+                    }),
+                _ => menu,
+            }
+        })
+    }
+
+    fn frame_rate_select(record60fps: bool, cx: &gpui::App) -> impl IntoElement {
+        let label = if record60fps { "60 FPS" } else { "30 FPS" };
+        controls::select("frame-rate", label, false, cx).dropdown_menu(move |menu, _, _| {
+            [("30 FPS", false), ("60 FPS", true)]
+                .into_iter()
+                .fold(menu, |menu, (label, value)| {
+                    menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(value == record60fps)
+                            .on_click(move |_, _, cx| {
+                                state::update_settings(cx, |settings| settings.record60fps = value);
+                            }),
+                    )
+                })
+        })
+    }
+
+    /// The path that opens the folder, in the accent colour.
+    fn folder_link(&self, folder: &Path, cx: &mut Context<Self>) -> impl IntoElement {
+        let full = folder.display().to_string();
+        let link = div()
+            .id("open-folder")
+            .cursor_pointer()
+            .text_color(palette(cx).kap)
+            .child(tildify(folder))
+            .on_click(cx.listener(|this, _, window, cx| this.open_folder(window, cx)));
+        controls::tooltip(link, full)
     }
 }
 
 impl Render for General {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = state::settings(cx).clone();
-        let checking = || "Checking this device…".to_owned();
-        let encoding = self.hardware.as_ref().map_or_else(checking, encoding_text);
-        let decoding = self.hardware.as_ref().map_or_else(checking, decoding_text);
-        let folder = tildify(&settings.kaptures_dir);
-        v_flex()
+        let colors = palette(cx);
+        let help = div()
+            .id("shortcuts-help")
+            .ml(px(8.))
+            .child(icon("help", px(16.)).text_color(colors.icon));
+        let help = controls::tooltip(
+            help,
+            "You can paste any valid Electron accelerator string like Command+Shift+5",
+        );
+        let encoding = self.encoder_line();
+        let decoding = self.decoder_line();
+        div()
+            .flex()
+            .flex_col()
             .w_full()
-            .child(row(
-                "Save to",
-                folder,
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("open-folder").small().label("Open").on_click(
-                            cx.listener(|this, _, window, cx| this.open_folder(window, cx)),
-                        ),
-                    )
-                    .child(
-                        Button::new("choose-folder")
-                            .small()
-                            .label("Choose…")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.choose_folder(window, cx)),
-                            ),
-                    ),
-                cx,
-            ))
-            .child(row(
-                "Show cursor",
-                "Display the mouse cursor in your Kaptures",
-                toggle("cursor", "Show cursor", settings.show_cursor, |s, on| {
-                    s.show_cursor = on;
-                    s.highlight_clicks &= on;
-                }),
-                cx,
-            ))
-            .when(self.capabilities.highlight_clicks, |list| {
-                list.child(row(
-                    "Highlight clicks",
-                    "Mark where you click",
-                    toggle(
-                        "clicks",
-                        "Highlight clicks",
-                        settings.highlight_clicks,
-                        |s, on| s.highlight_clicks = on,
-                    )
-                    .disabled(!settings.show_cursor),
-                    cx,
-                ))
-            })
-            .child(row(
-                "Record at 60 FPS",
-                "Smoother, but larger files and more work for this device",
-                toggle(
-                    "60fps",
-                    "Record at 60 FPS",
-                    settings.record60fps,
-                    |s, on| s.record60fps = on,
-                ),
-                cx,
-            ))
-            .child(row(
-                "Record microphone",
-                "Record audio from an input device",
-                toggle(
-                    "audio",
-                    "Record microphone",
-                    settings.record_audio,
-                    |s, on| s.record_audio = on,
-                ),
-                cx,
-            ))
-            .when(settings.record_audio, |list| {
-                list.child(row(
-                    "Microphone",
-                    "Input device to record",
-                    self.microphone_menu(settings.audio_input_device_id.clone()),
-                    cx,
-                ))
-            })
-            .child(row(
-                "Keyboard shortcuts",
-                "Use shortcuts from any application",
-                toggle(
-                    "shortcuts",
-                    "Keyboard shortcuts",
-                    settings.enable_shortcuts,
-                    |s, on| s.enable_shortcuts = on,
-                ),
-                cx,
-            ))
-            .when(settings.enable_shortcuts, |list| {
-                list.child(row(
-                    "Trigger Kap",
-                    "Click the field, then press the keys",
-                    self.shortcut.clone(),
-                    cx,
-                ))
-            })
-            .child(row(
-                "Loop exports",
-                "Repeat GIF and APNG exports forever",
-                toggle("loop", "Loop exports", settings.loop_exports, |s, on| {
-                    s.loop_exports = on
-                }),
-                cx,
-            ))
-            .child(row(
-                "Lossy GIF compression",
-                "Smaller GIFs with slightly lower quality",
-                toggle(
-                    "lossy",
-                    "Lossy GIF compression",
-                    settings.lossy_compression,
-                    |s, on| s.lossy_compression = on,
-                ),
-                cx,
-            ))
-            .child(row(
-                "Hardware video encoding",
-                encoding,
-                toggle(
-                    "encode",
-                    "Hardware video encoding",
-                    settings.hardware_encode,
-                    |s, on| s.hardware_encode = on,
-                ),
-                cx,
-            ))
-            .child(row(
-                "Hardware video decoding",
-                decoding,
-                toggle(
-                    "decode",
-                    "Hardware video decoding",
-                    settings.hardware_decode,
-                    |s, on| s.hardware_decode = on,
-                ),
-                cx,
-            ))
             .child(
-                div()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Hardware is faster. Software encoding makes smaller files."),
+                Item::new()
+                    .parent()
+                    .title("Show cursor")
+                    .subtitle("Display the mouse cursor in your Kaptures")
+                    .control(toggle("cursor", "Show cursor", settings.show_cursor, |s, on| {
+                        s.show_cursor = on;
+                        s.highlight_clicks &= on;
+                    })),
             )
-            .child(row(
-                "Start at login",
-                "Launch Kap when you sign in",
-                toggle(
-                    "login",
-                    "Start at login",
-                    settings.start_at_login,
-                    |settings, on| settings.start_at_login = on,
-                ),
-                cx,
-            ))
+            .when(self.capabilities.highlight_clicks, |list| {
+                list.child(
+                    Item::new().subtitle("Highlight clicks").control(
+                        toggle(
+                            "clicks",
+                            "Highlight clicks",
+                            settings.highlight_clicks,
+                            |s, on| s.highlight_clicks = on,
+                        )
+                        .disabled(!settings.show_cursor),
+                    ),
+                )
+            })
+            .child(
+                Item::new()
+                    .parent()
+                    .title(div().flex().child("Keyboard shortcuts").child(help))
+                    .subtitle("Toggle and customise keyboard shortcuts")
+                    .control(toggle(
+                        "shortcuts",
+                        "Keyboard shortcuts",
+                        settings.enable_shortcuts,
+                        |s, on| s.enable_shortcuts = on,
+                    )),
+            )
+            .when(settings.enable_shortcuts, |list| {
+                list.child(
+                    Item::new()
+                        .subtitle("Toggle Kap")
+                        .control(self.shortcut.clone()),
+                )
+            })
+            .child(
+                Item::new()
+                    .title("Loop exports")
+                    .subtitle("Infinitely loop exports when supported")
+                    .control(toggle(
+                        "loop",
+                        "Loop exports",
+                        settings.loop_exports,
+                        |s, on| s.loop_exports = on,
+                    )),
+            )
+            .child(
+                Item::new()
+                    .parent()
+                    .title("Audio recording")
+                    .subtitle("Record audio from input device")
+                    .control(toggle(
+                        "audio",
+                        "Audio recording",
+                        settings.record_audio,
+                        |s, on| s.record_audio = on,
+                    )),
+            )
+            .when(settings.record_audio, |list| {
+                list.child(
+                    Item::new().subtitle("Select input device").control(
+                        self.microphone_select(settings.audio_input_device_id.clone(), cx),
+                    ),
+                )
+            })
+            .child(
+                Item::new()
+                    .title("Capture frame rate")
+                    .subtitle("Increased FPS impacts performance and file size")
+                    .control(Self::frame_rate_select(settings.record60fps, cx)),
+            )
+            .child(
+                Item::new()
+                    .title("Start automatically")
+                    .subtitle("Launch Kap on system startup")
+                    .control(toggle(
+                        "login",
+                        "Start automatically",
+                        settings.start_at_login,
+                        |s, on| s.start_at_login = on,
+                    )),
+            )
+            .child(
+                Item::new()
+                    .title("Save to…")
+                    .subtitle(self.folder_link(&settings.kaptures_dir, cx))
+                    .control(Button::new("choose-folder", "Choose").on_click(
+                        cx.listener(|this, _, window, cx| this.choose_folder(window, cx)),
+                    )),
+            )
+            .child(
+                Item::new()
+                    .title("Hardware video encoding")
+                    .subtitle("Speed up H.264 and HEVC exports. Leave off for smaller files.")
+                    .map(|item| match encoding {
+                        Some(line) => item.subtitle(line),
+                        None => item,
+                    })
+                    .control(toggle(
+                        "encode",
+                        "Hardware video encoding",
+                        settings.hardware_encode,
+                        |s, on| s.hardware_encode = on,
+                    )),
+            )
+            .child(
+                Item::new()
+                    .title("Hardware video decoding")
+                    .subtitle(if cfg!(target_os = "macos") {
+                        "Use Apple Silicon to read video for H.264 and HEVC exports and cropping. This can reduce CPU use."
+                    } else {
+                        "Use the graphics card to read video for H.264 and HEVC exports and cropping. This can reduce CPU use."
+                    })
+                    .map(|item| match decoding {
+                        Some(line) => item.subtitle(line),
+                        None => item,
+                    })
+                    .control(toggle(
+                        "decode",
+                        "Hardware video decoding",
+                        settings.hardware_decode,
+                        |s, on| s.hardware_decode = on,
+                    )),
+            )
+            .child(
+                Item::new()
+                    .parent()
+                    .title("Lossy GIF compression")
+                    .subtitle("Smaller file size for a minor quality degradation.")
+                    .control(toggle(
+                        "lossy",
+                        "Lossy GIF compression",
+                        settings.lossy_compression,
+                        |s, on| s.lossy_compression = on,
+                    )),
+            )
     }
 }
 

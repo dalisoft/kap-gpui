@@ -2,7 +2,8 @@
 
 use gpui::{
     AnyWindowHandle, App, Bounds, Entity, Global, Pixels, Render, SharedString, Size, Subscription,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, point, prelude::*, px,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, point,
+    prelude::*, px,
 };
 use gpui_component::{Root, Theme};
 use std::collections::HashMap;
@@ -35,6 +36,26 @@ pub fn open_or_focus<V: Render + 'static>(
     cx: &mut App,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) {
+    open(key, options, WindowKind::Normal, cx, build);
+}
+
+/// Like [`open_or_focus`], for a window that blocks the one it is opened from.
+pub fn open_modal<V: Render + 'static>(
+    key: SharedString,
+    options: Options,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+) {
+    open(key, options, WindowKind::Dialog, cx, build);
+}
+
+fn open<V: Render + 'static>(
+    key: SharedString,
+    options: Options,
+    kind: WindowKind,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+) {
     if focus(&key, cx) {
         return;
     }
@@ -55,6 +76,8 @@ pub fn open_or_focus<V: Render + 'static>(
         window_min_size: Some(min_size),
         is_resizable: resizable,
         app_id: Some("kap".into()),
+        is_minimizable: kind == WindowKind::Normal,
+        kind,
         ..Default::default()
     };
     cx.default_global::<Windows>()

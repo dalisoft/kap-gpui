@@ -1,27 +1,23 @@
 //! The Plugins tab: find, install, set up and remove plugins.
 
-use super::config_form::ConfigForm;
+use super::config_window;
 use crate::{
     services::{self, RecordService},
     state::{self, AppState},
     ui::{
         catalog::{Catalog, service_id},
+        controls::{self, Button, Item, Switch},
+        icons::icon,
+        style::{Palette, palette},
         window::{background, observe_settings},
     },
 };
-use gpui::{Context, Entity, Render, SharedString, Window, div, prelude::*};
-use gpui_component::{
-    ActiveTheme, Disableable, Sizable, WindowExt,
-    button::{Button, ButtonVariants},
-    h_flex,
-    notification::Notification,
-    spinner::Spinner,
-    switch::Switch,
-    tab::{Tab, TabBar},
-    v_flex,
+use gpui::{
+    AnyElement, App, Context, Entity, FontWeight, Render, Role, SharedString, Window, div,
+    prelude::*, px,
 };
+use gpui_component::{WindowExt, notification::Notification, spinner::Spinner};
 use kap_plugins::{PluginInfo, ServiceKind};
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -41,8 +37,6 @@ pub struct Plugins {
     discovered: Discovered,
     /// Name of the plugin being changed. One at a time, as npm folders are shared.
     busy: Option<String>,
-    /// Open config forms by plugin name.
-    forms: HashMap<String, Entity<ConfigForm>>,
 }
 
 /// Installed plugins with the registry's newest version, then the rest by name.
@@ -112,7 +106,6 @@ impl Plugins {
             catalog,
             discovered: Discovered::Loading,
             busy: None,
-            forms: HashMap::new(),
         };
         this.search(window, cx);
         this
@@ -154,7 +147,6 @@ impl Plugins {
     }
 
     fn uninstall(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.forms.remove(&name);
         let prefix = service_id(&name, "");
         state::update_settings(cx, |settings| {
             settings
@@ -207,25 +199,23 @@ impl Plugins {
         .detach();
     }
 
-    fn toggle_form(&mut self, plugin: &PluginInfo, window: &mut Window, cx: &mut Context<Self>) {
-        if self.forms.remove(&plugin.name).is_none() {
-            let form = cx.new(|cx| ConfigForm::new(plugin, window, cx));
-            self.forms.insert(plugin.name.clone(), form);
-        }
-        cx.notify();
-    }
-
-    fn plugin(&self, plugin: PluginInfo, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let name = plugin.name.clone();
-        let id = |part: &str| SharedString::from(format!("{part}:{name}"));
-        let busy = self.busy.as_ref() == Some(&name);
-        let blocked = self.busy.is_some();
-        let configurable = plugin.installed
+    fn configurable(plugin: &PluginInfo) -> bool {
+        plugin.installed
             && plugin.problem.is_none()
             && plugin
                 .services
                 .iter()
-                .any(|service| !service.config.is_empty());
+                .any(|service| !service.config.is_empty())
+    }
+
+    /// The plugin's row, and one for each recording service it has.
+    fn plugin(&self, plugin: &PluginInfo, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let colors = palette(cx);
+        let name = plugin.name.clone();
+        let id = |part: &str| SharedString::from(format!("{part}:{name}"));
+        let busy = self.busy.as_ref() == Some(&name);
+        let blocked = self.busy.is_some();
+        let configurable = Self::configurable(plugin);
         let needs_config = configurable
             && plugin.services.iter().any(|service| {
                 !service.config.is_empty()
@@ -234,7 +224,19 @@ impl Plugins {
                         .read(cx)
                         .is_configured(&plugin.name, &service.title)
             });
-        let record: Vec<_> = plugin
+        let open_config = {
+            let plugin = plugin.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                config_window::open(&plugin, cx)
+            }
+        };
+        let mut version = plugin.version.clone();
+        if has_update(plugin)
+            && let Some(latest) = &plugin.latest_version
+        {
+            version = format!("{version} → {latest}");
+        }
+        let records: Vec<_> = plugin
             .services
             .iter()
             .filter(|service| {
@@ -242,118 +244,144 @@ impl Plugins {
             })
             .map(|service| self.record_switch(&plugin.name, &service.title, cx))
             .collect();
-        let problem = plugin
+
+        let warning = plugin
             .problem
-            .clone()
-            .or_else(|| needs_config.then(|| "Needs to be set up before use".to_owned()));
-        let form = self.forms.get(&name).cloned();
-        let mut version = plugin.version.clone();
-        if has_update(&plugin)
-            && let Some(latest) = &plugin.latest_version
-        {
-            version = format!("{version} → {latest}");
-        }
-        let actions = h_flex()
-            .gap_1p5()
-            .flex_shrink_0()
-            .when(busy, |actions| actions.child(Spinner::new().small()))
-            .when(configurable, |actions| {
-                let plugin = plugin.clone();
-                actions.child(
-                    Button::new(id("configure"))
-                        .small()
-                        .label(if form.is_some() { "Close" } else { "Configure" })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.toggle_form(&plugin, window, cx);
-                        })),
-                )
-            })
-            .when(has_update(&plugin), |actions| {
-                let name = name.clone();
-                actions.child(
-                    Button::new(id("update"))
-                        .small()
-                        .primary()
-                        .label("Update")
-                        .disabled(blocked)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.install(name.clone(), window, cx);
-                        })),
-                )
-            })
-            .child({
-                let (name, installed) = (name.clone(), plugin.installed);
-                Button::new(id("change"))
-                    .small()
-                    .label(if installed { "Uninstall" } else { "Install" })
-                    // Something that can't work here can still be removed.
-                    .disabled(blocked || (!installed && plugin.problem.is_some()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if installed {
-                            this.uninstall(name.clone(), window, cx);
-                        } else {
-                            this.install(name.clone(), window, cx);
-                        }
-                    }))
+            .as_ref()
+            .map(|problem| format!("This plugin is not supported. {problem}"))
+            .or_else(|| needs_config.then(|| "This plugin requires configuration".to_owned()))
+            .map(|text| {
+                let glyph = div()
+                    .id(id("warning"))
+                    .child(icon("error", px(24.)).text_color(colors.error))
+                    .when(configurable, |glyph| {
+                        glyph.cursor_pointer().on_click(open_config.clone())
+                    });
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .self_center()
+                    .h(px(36.))
+                    .pr(px(16.))
+                    .mr(px(16.))
+                    .border_r_1()
+                    .border_color(colors.divider)
+                    .child(controls::tooltip(glyph, text))
             });
-        let title = match plugin.homepage.clone() {
-            Some(url) if url.starts_with("https://") || url.starts_with("http://") => {
-                Button::new(id("home"))
-                    .link()
-                    .compact()
-                    .label(plugin.pretty_name.clone())
-                    .on_click(move |_, _, cx| cx.open_url(&url))
-                    .into_any_element()
-            }
-            _ => div()
-                .text_sm()
-                .child(plugin.pretty_name.clone())
-                .into_any_element(),
-        };
-        v_flex()
-            .px_4()
-            .py_2p5()
-            .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
+
+        let homepage = plugin
+            .homepage
+            .clone()
+            .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
+        let title = div()
+            .flex()
+            .flex_wrap()
             .child(
-                h_flex()
-                    .gap_4()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                h_flex().gap_2().child(title).child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(version),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(plugin.description.clone()),
-                            )
-                            .children(problem.map(|problem| {
-                                div().text_xs().text_color(cx.theme().danger).child(problem)
-                            })),
-                    )
-                    .child(actions),
+                div()
+                    .id(id("home"))
+                    .text_color(colors.kap)
+                    .child(plugin.pretty_name.clone())
+                    .when_some(homepage, |title, url| {
+                        title
+                            .role(Role::Link)
+                            .cursor_pointer()
+                            .hover(|style| style.underline())
+                            .on_click(move |_, _, cx| cx.open_url(&url))
+                    }),
             )
-            .children(record)
-            .children(form)
+            .child(
+                div()
+                    .pl(px(8.))
+                    .text_color(gpui::rgb(0x808080))
+                    .child(version),
+            );
+
+        let installed = plugin.installed;
+        let switch = {
+            let name = name.clone();
+            // While it changes, the switch already shows where it is going.
+            Switch::new(id("change"), format!("Install {}", plugin.pretty_name))
+                .checked(installed != busy)
+                .loading(busy)
+                // Something that can't work here can still be removed.
+                .disabled(blocked || (!installed && plugin.problem.is_some()))
+                .on_change(cx.listener(move |this, _: &bool, window, cx| {
+                    if installed {
+                        this.uninstall(name.clone(), window, cx);
+                    } else {
+                        this.install(name.clone(), window, cx);
+                    }
+                }))
+        };
+        let controls_row = div()
+            .flex()
+            .items_center()
+            .when(configurable, |row| {
+                row.child(Self::edit_button(id("configure"), &colors, open_config))
+            })
+            .when(has_update(plugin), |row| {
+                let name = name.clone();
+                row.child(
+                    div().mr(px(16.)).child(
+                        Button::new(id("update"), "Update")
+                            .disabled(blocked)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.install(name.clone(), window, cx);
+                            })),
+                    ),
+                )
+            })
+            .child(switch);
+
+        let item = Item::new()
+            .title(title)
+            .subtitle(plugin.description.clone())
+            .map(|item| match &plugin.problem {
+                Some(problem) => item.subtitle(problem.clone()),
+                None => item,
+            })
+            .map(|item| match warning {
+                Some(warning) => item.warning(warning),
+                None => item,
+            })
+            .map(|item| {
+                if records.is_empty() {
+                    item
+                } else {
+                    item.parent()
+                }
+            })
+            .control(controls_row);
+        std::iter::once(item.into_any_element())
+            .chain(records)
+            .collect()
     }
 
-    fn record_switch(
-        &self,
-        plugin: &str,
-        service: &str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    fn edit_button(
+        id: SharedString,
+        colors: &Palette,
+        open: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let (color, hover) = (colors.icon, colors.icon_hover);
+        div()
+            .id(id)
+            .group("edit")
+            .role(Role::Button)
+            .aria_label("Configure")
+            .tab_index(0)
+            .mr(px(16.))
+            .cursor_pointer()
+            .child(
+                icon("edit", px(18.))
+                    .text_color(color)
+                    .group_hover("edit", move |style| style.text_color(hover)),
+            )
+            .on_click(open)
+    }
+
+    fn record_switch(&self, plugin: &str, service: &str, cx: &mut Context<Self>) -> AnyElement {
         let ready = self.catalog.read(cx).is_configured(plugin, service);
         let service = RecordService {
             plugin: plugin.into(),
@@ -361,106 +389,176 @@ impl Plugins {
         };
         let id = service.id();
         let enabled = state::settings(cx).enabled_record_services.contains(&id);
-        h_flex()
-            .justify_between()
-            .text_sm()
-            .child(service.title.clone())
-            .child(
-                Switch::new(SharedString::from(format!("record:{id}")))
-                    .checked(enabled)
-                    .disabled(!ready && !enabled)
-                    .accessibility_label(format!("Use {} while recording", service.title))
-                    // Asks the plugin first, which may refuse.
-                    .on_change(move |_, _, cx| services::toggle(service.clone(), cx)),
+        Item::new()
+            .subtitle(service.title.clone())
+            .control(
+                Switch::new(
+                    SharedString::from(format!("record:{id}")),
+                    format!("Use {} while recording", service.title),
+                )
+                .checked(enabled)
+                .disabled(!ready && !enabled)
+                // Asks the plugin first, which may refuse.
+                .on_change(move |_, _, cx| services::toggle(service.clone(), cx)),
             )
+            .into_any_element()
     }
 
-    fn message(
-        text: impl Into<SharedString>,
-        action: Option<Button>,
-        cx: &Context<Self>,
-    ) -> gpui::Div {
-        v_flex()
-            .w_full()
-            .p_8()
-            .gap_3()
+    /// What an empty tab shows: a parcel, a title, a sentence and a link.
+    fn empty(
+        title: &'static str,
+        subtitle: impl Into<SharedString>,
+        link: &'static str,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = palette(cx);
+        div()
+            .flex()
+            .flex_col()
             .items_center()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(text.into())
-            .children(action)
+            .px(px(16.))
+            .child(
+                div()
+                    .h(px(200.))
+                    .mb(px(-32.))
+                    .text_size(px(126.))
+                    .line_height(px(200.))
+                    .child("📦"),
+            )
+            .child(
+                div()
+                    .mt(px(36.))
+                    .h(px(24.))
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .mb(px(16.))
+                    .text_color(gpui::rgb(0x808080))
+                    .text_center()
+                    .child(subtitle.into()),
+            )
+            .child(
+                div()
+                    .id(link)
+                    .role(Role::Link)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.kap)
+                    .child(link)
+                    .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx))),
+            )
+            .into_any_element()
     }
 }
 
 impl Render for Plugins {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let installed = &self.catalog.read(cx).installed;
         let found: &[PluginInfo] = match &self.discovered {
             Discovered::Ready(found) => found,
             _ => &[],
         };
-        let mut plugins = merge(installed, found);
-        if self.view == View::Installed {
-            plugins.retain(|plugin| plugin.installed);
-        }
-        let retry = || {
-            Button::new("retry")
-                .small()
-                .label("Try Again")
-                .on_click(cx.listener(|this, _, window, cx| this.search(window, cx)))
-        };
-        let notice = match (&self.discovered, self.view) {
-            (Discovered::Loading, View::Discover) => {
-                Some(Self::message("Looking for plugins…", None, cx).child(Spinner::new()))
-            }
-            (Discovered::Failed(error), View::Discover) => Some(Self::message(
-                format!("Could not load the plugin list. {error}"),
-                Some(retry()),
-                cx,
-            )),
-            (Discovered::Ready(_), View::Discover) if plugins.is_empty() => {
-                Some(Self::message("No plugins found", Some(retry()), cx))
-            }
-            (_, View::Installed) if plugins.is_empty() => Some(Self::message(
-                "No plugins yet. They add places to share to, edits and recording extras.",
-                Some(
-                    Button::new("browse")
-                        .small()
-                        .label("Browse Plugins")
-                        .on_click(cx.listener(|this, _, _, cx| this.show(View::Discover, cx))),
-                ),
-                cx,
-            )),
-            _ => None,
-        };
-        let rows: Vec<_> = plugins
-            .into_iter()
-            .map(|plugin| self.plugin(plugin, cx))
+        let all = merge(installed, found);
+        let installed_rows: Vec<_> = all
+            .iter()
+            .filter(|plugin| plugin.installed)
+            .flat_map(|plugin| self.plugin(plugin, cx))
             .collect();
-        v_flex()
-            .w_full()
-            .child(
-                h_flex().px_4().py_2().child(
-                    TabBar::new("plugin-view")
-                        .segmented()
-                        .selected_index(match self.view {
-                            View::Discover => 0,
-                            View::Installed => 1,
-                        })
-                        .child(Tab::new().label("Discover"))
-                        .child(Tab::new().label("Installed"))
-                        .on_click(cx.listener(|this, index: &usize, _, cx| {
-                            let view = if *index == 0 {
-                                View::Discover
-                            } else {
-                                View::Installed
-                            };
-                            this.show(view, cx);
-                        })),
-                ),
-            )
-            .children(notice)
-            .children(rows)
+        let discover: Vec<AnyElement> = match &self.discovered {
+            Discovered::Failed(error) => {
+                let error = error.clone();
+                vec![
+                    controls::tooltip(
+                        div().id("npm-error").child(Self::empty(
+                            "Oops!",
+                            "Something went wrong…",
+                            "Refresh",
+                            |this, window, cx| this.search(window, cx),
+                            cx,
+                        )),
+                        error,
+                    )
+                    .into_any_element(),
+                ]
+            }
+            Discovered::Loading if all.is_empty() => vec![
+                div()
+                    .flex()
+                    .justify_center()
+                    .p(px(32.))
+                    .child(Spinner::new())
+                    .into_any_element(),
+            ],
+            Discovered::Ready(_) if all.is_empty() => vec![Self::empty(
+                "No plugins found",
+                "The list of plugins is empty.",
+                "Refresh",
+                |this, window, cx| this.search(window, cx),
+                cx,
+            )],
+            _ => all
+                .iter()
+                .flat_map(|plugin| self.plugin(plugin, cx))
+                .collect(),
+        };
+        let installed = if installed_rows.is_empty() {
+            vec![Self::empty(
+                "No plugins yet",
+                "Customize Kap to your liking with plugins.",
+                "Browse",
+                |this, _, cx| this.show(View::Discover, cx),
+                cx,
+            )]
+        } else {
+            installed_rows
+        };
+        let list = |id: &'static str, rows: Vec<AnyElement>| {
+            div()
+                .id(id)
+                .size_full()
+                .overflow_y_scroll()
+                .children(rows)
+                .into_any_element()
+        };
+        let selected = usize::from(self.view == View::Installed);
+        let lists = vec![list("discover", discover), list("installed", installed)];
+        let pages = controls::slider("plugin-views", selected, lists, window, cx);
+        let colors = palette(cx);
+        let this = cx.weak_entity();
+        let nav = controls::tabs(
+            "plugin-view",
+            &["Discover".into(), "Installed".into()],
+            selected,
+            48.,
+            move |index, _, cx| {
+                let view = if index == 0 {
+                    View::Discover
+                } else {
+                    View::Installed
+                };
+                let _ = this.update(cx, |this, cx| this.show(view, cx));
+            },
+            cx,
+        )
+        // The original's inset line of light, in both appearances.
+        .child(
+            crate::ui::style::line(gpui::rgb(0xffffff))
+                .absolute()
+                .top_0(),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(nav)
+            .child(controls::tabs_edge(&colors))
+            .child(pages)
     }
 }
 
