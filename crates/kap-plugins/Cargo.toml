@@ -10,3 +10,27 @@ serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
 tempfile.workspace = true
+base64 = "0.22"
+bytes = "1"
+encoding_rs = "0.8"
+flate2 = "1"
+futures-core = "0.3"
+getrandom = "0.4"
+hmac = "0.13"
+hyper = { version = "1", features = ["client", "http1"] }
+jsonschema = { version = "0.67", default-features = false }
+md-5 = "0.11"
+node-semver = "2.2"
+oxc = { version = "0.164", features = ["ast_visit", "codegen", "semantic", "transformer"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "system-proxy"] }
+rquickjs = "0.15"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha1 = "0.11"
+sha2 = "0.11"
+shared_child = "1"
+tar = { version = "0.4", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -6,11 +6,11 @@ You can discover plugins or view installed ones by clicking the `Kap` menu, `Pre
 
 ## Getting started
 
-A Kap plugin is an npm package that exports one or more services. The plugin runs in the main Electron process (Node.js). That means you can use any npm package in your plugin. Kap plugins are published to npm, like any other npm package.
+A Kap plugin is an npm package that exports one or more services. Kap runs it in its own small JavaScript runtime, so users don't need Node.js or npm. Many npm packages work there, but not all: see [Compatibility](#compatibility). Kap plugins are published to npm, like any other npm package.
 
 Take a look at existing plugin examples in each section to see how they work.
 
-Tip: You can use modern JavaScript features like async/await in your plugin.
+Tip: You can use modern JavaScript features like async/await, ES modules and TypeScript in your plugin. No build step is needed.
 
 ## Requirements
 
@@ -20,16 +20,60 @@ Tip: You can use modern JavaScript features like async/await in your plugin.
 - The readme should follow the style of [`kap-giphy`](https://github.com/wulkano/kap-giphy).
 - Your plugin must be tested, preferably using [`kap-plugin-test`](https://github.com/SamVerschueren/kap-plugin-test) and [`kap-plugin-mock-context`](https://github.com/samverschueren/kap-plugin-mock-context). [Example](https://github.com/wulkano/kap-giphy/blob/main/test/test.js).
 - The package.json file can include a `kap` object with the following options:
-    - `version`: a [semver range](https://nodesource.com/blog/semver-a-primer/) of the Kap versions your plugin supports. Defaults to `*`.
-    - `macosVersion`: a [semver range](https://nodesource.com/blog/semver-a-primer/) of the macOS versions your plugin supports. Defaults to `*`.
+    - `version`: a [semver range](https://nodesource.com/blog/semver-a-primer/) of the Kap versions your plugin supports. Defaults to `*`. Ranges that include Kap 3.6 are accepted too, as the plugin API is the same.
+    - `macosVersion`: a [semver range](https://nodesource.com/blog/semver-a-primer/) of the macOS versions your plugin supports. Defaults to `*`. Setting it also means that the plugin only works on macOS.
 
 - **Deprecation notice:** If your plugin only supports specific versions of Kap, include a `kapVersion` field in the package.json with a [semver range](https://nodesource.com/blog/semver-a-primer/). This is still supported but will be removed at some point in favor of `kap.version`.
 
 ## Development
 
-When you develop a plugin it’s useful to be able to try it out in Kap. In the directory of your plugin, run `$ npm link`, go to `~/Library/Application Support/Kap/plugins` and run `$ npm link plugin-name `, and then add `"plugin-name": "latest"` to the `"dependencies"` in the package.json there. Your plugin should now be shown in Kap.
+When you develop a plugin it’s useful to be able to try it out in Kap. Kap keeps its plugins in a `plugins` folder inside its data folder. Create a folder named `dev` in there and put a link to the directory of your plugin into it, under the name of the plugin:
 
-When Kap is built for production, it prunes dependencies at launch time. In order to avoid any issues, make sure to run `$ npm link` after launching Kap, and make sure to re-run it if you restart Kap. Alternatively, you can run Kap in dev mode by downloading the source and running `$ yarn start`.
+```console
+$ ln -s ~/code/kap-unicorn "<plugins folder>/dev/kap-unicorn"
+```
+
+For a scoped package, replace the `/` in the name with `+`. Copying the directory works too. Your plugin should now be shown in Kap, and it takes precedence over an installed version. Kap does not install the dependencies of plugins in `dev`, so run `$ npm install` in the directory yourself. Everything must be inside that directory: Kap doesn’t follow links to packages elsewhere.
+
+`console.log()` writes to Kap’s log. Errors in the log and in Kap contain the stack trace.
+
+## Security
+
+**Plugins run with your rights.** A plugin can read and change your files, start programs and use the network, exactly like any other program you start. The runtime is not a sandbox. Only install plugins you trust.
+
+What Kap does do:
+
+- It only downloads packages from the npm registry, checks them against the registry’s checksums and never runs install scripts (`preinstall`, `install`, `postinstall`).
+- It loads code only from the plugin’s own directory.
+- It passes on only basic environment variables, such as `HOME` and `PATH`.
+- It stops the plugin, its requests and the programs it started when the user cancels.
+- It keeps the settings of a plugin, which may contain tokens, in a file that only you can read (on macOS and Linux). They are not encrypted.
+
+An update replaces the installed version only after the new one was downloaded completely and loads.
+
+## Compatibility
+
+Kap reports a plugin that needs something unsupported as incompatible, without running it. Dependencies are only checked for what they load right away, so a rarely used function can still fail when it’s called.
+
+| | Supported | Not supported |
+| --- | --- | --- |
+| Language | CommonJS, ES modules, `import()`, TypeScript, JSX | Top-level `await`, `Intl`, `WebAssembly`, `fetch()` (use `context.request()`) |
+| Packages | Dependencies from the npm registry | Native addons (`.node`), dependencies from Git or URLs, install scripts, peer dependencies that are not listed as dependencies |
+| Files | `fs`, `fs/promises`, `path` | Watching files |
+| Network | `http` and `https` clients, and libraries built on them | Servers, WebSockets, `net`, `tls`, `dgram`, `dns` and `http2` (they load, but throw when used), custom certificates |
+| Programs | `child_process` without `fork()` | `cluster`, `worker_threads` |
+| Data | `buffer`, `stream`, `string_decoder`, `zlib` (gzip, deflate), `url`, `querystring`, `punycode` | `stream/web` |
+| `crypto` | Hashes, HMAC, random bytes, PBKDF2 | Signatures, encryption, keys. Google service accounts need these |
+| Other modules | `assert`, `async_hooks`, `console`, `events`, `module`, `os`, `perf_hooks`, `process`, `timers`, `tty`, `util` | `domain` (loads only), `readline`, `repl`, `v8`, `vm` and others |
+| `electron` | `clipboard.writeText()`, `shell`, `Notification`, basics of `app` | Windows (`BrowserWindow`), menus, `Tray`, `screen`, `globalShortcut`, `ipcMain`, `remote` |
+
+Other differences from Kap 3:
+
+- Clicks on notifications are not reported, so the `action` of `.notify(text, action)` is never called.
+- `dialog.showMessageBox()` shows a notification instead and answers with the cancel button. File dialogs answer that they were canceled.
+- `apertureOptions.cropArea` is missing when the whole screen is recorded, and its `y` is measured from the top of the screen instead of the bottom.
+- All hooks of one recording share a running plugin. Everything else starts the plugin anew, so keep data in `config` rather than in variables.
+- A hook may take up to two minutes, and loading the plugin up to 20 seconds. The actions of share and edit services have no limit.
 
 ## Services
 
@@ -102,7 +146,7 @@ The `action` function is where you implement the behavior of your service. The f
 - `.config`: Get and set config for your plugin. It’s an instance of [`electron-store`](https://github.com/sindresorhus/electron-store#instance).
 - `.request()`: Do a network request, like uploading. It’s a wrapper around [`got`](https://github.com/sindresorhus/got).
 - `.copyToClipboard(text)`: Copy text to the clipboard. If you for example copy a link to the uploaded recording to the clipboard, don’t forget to `.notify()` the user about it.
-- `.notify(text, action)`: Show a notification. Optionally pass in a function that is called with the event when the notification is clicked.
+- `.notify(text, action)`: Show a notification. The optional function was called when the notification was clicked, which [no longer happens](#compatibility).
 - `.setProgress(text, percentage)`: Update progress information in the Kap export window. Use this whenever you have long-running jobs, like uploading. The `percentage` should be a number between `0` and `1`.
 - `.openConfigFile()`: Open the plugin config file in the user’s editor.
 - `.cancel()`: Indicate that the plugin operation canceled for some reason. [Example.](https://github.com/wulkano/kap/blob/efc32d12f381615c9fcfc41065d9c2ee200e8975/app/src/main/save-file-service.js#L28-L31) If the cancelation was not the result of a user gesture, use `.notify()` to inform the user why it was canceled.
@@ -192,7 +236,7 @@ const reverseAction = async context => {
 - `.config`: Get and set config for your plugin. It’s an instance of [`electron-store`](https://github.com/sindresorhus/electron-store#instance).
 - `.request()`: Do a network request, like uploading. It’s a wrapper around [`got`](https://github.com/sindresorhus/got).
 - `.copyToClipboard(text)`: Copy text to the clipboard. If you for example copy a link to the uploaded recording to the clipboard, don’t forget to `.notify()` the user about it.
-- `.notify(text, action)`: Show a notification. Optionally pass in a function that is called with the event when the notification is clicked.
+- `.notify(text, action)`: Show a notification. The optional function was called when the notification was clicked, which [no longer happens](#compatibility).
 - `.openConfigFile()`: Open the plugin config file in the user’s editor.
 - `.cancel()`: Indicate that the plugin operation canceled for some reason. [Example.](https://github.com/wulkano/kap/blob/efc32d12f381615c9fcfc41065d9c2ee200e8975/app/src/main/save-file-service.js#L28-L31) If the cancelation was not the result of a user gesture, use `.notify()` to inform the user why it was canceled.
 - `.waitForDeepLink()`: Returns a Promise that resolves when a deep link for this plugin is opened. The link should be in the format `kap://plugins/{pluginName}/{rest}`, where `pluginName` is the npm package name and `rest` is the string the Promise will resolve with. This is useful for [OAuth flows](#oauth).
@@ -293,7 +337,7 @@ The hook functions receive a `context` argument with some metadata and utility m
 - `.config`: Get and set config for your plugin. It’s an instance of [`electron-store`](https://github.com/sindresorhus/electron-store#instance).
 - `.request()`: Do a network request, like uploading. It’s a wrapper around [`got`](https://github.com/sindresorhus/got).
 - `.copyToClipboard(text)`: Copy text to the clipboard. If you for example copy a link to the uploaded recording to the clipboard, don’t forget to `.notify()` the user about it.
-- `.notify(text, action)`: Show a notification. Optionally pass in a function that is called with the event when the notification is clicked.
+- `.notify(text, action)`: Show a notification. The optional function was called when the notification was clicked, which [no longer happens](#compatibility).
 - `.openConfigFile()`: Open the plugin config file in the user’s editor.
 - `.cancel()`: Indicate that the plugin operation canceled for some reason. [Example.](https://github.com/wulkano/kap/blob/efc32d12f381615c9fcfc41065d9c2ee200e8975/app/src/main/save-file-service.js#L28-L31) If the cancelation was not the result of a user gesture, use `.notify()` to inform the user why it was canceled.
 - `.waitForDeepLink()`: Returns a Promise that resolves when a deep link for this plugin is opened. The link should be in the format `kap://plugins/{pluginName}/{rest}`, where `pluginName` is the npm package name and `rest` is the string the Promise will resolve with. This is useful for [OAuth flows](#oauth).
@@ -365,10 +409,10 @@ const config = {
 
 // Later
 
-electron.globalShortcut.register(config.get('shortcut'), () => { /* ... */ });
+const shortcut = config.get('keyboardShortcut');
 ```
 
-**Note:** Kap will not register any action for the keyboard shortcut. That is up to the plugin implementation.
+**Note:** Kap will not register any action for the keyboard shortcut. That is up to the plugin implementation. Electron’s `globalShortcut` is not available, so this is only useful for plugins that pass the shortcut on to another program.
 
 ## General APIs
 

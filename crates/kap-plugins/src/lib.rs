@@ -1,7 +1,20 @@
 //! JavaScript plugin host: installs Kap plugins from npm, parses and lowers them with oxc, and
 //! runs them in an embedded QuickJS runtime. All calls block.
 
-use kap_core::{CancelToken, Error, Format, Progress, Result};
+mod compile;
+mod config;
+mod http;
+mod js;
+mod manager;
+mod native;
+mod npm;
+mod platform;
+mod process;
+mod resolve;
+mod runtime;
+mod session;
+
+use kap_core::{CancelToken, Format, Progress, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -99,64 +112,85 @@ pub struct RecordOutcome {
     pub enabled: bool,
 }
 
+/// Installs, lists and runs plugins below one directory. Clones share their state.
 #[derive(Clone)]
 pub struct PluginManager {
     dir: PathBuf,
-    #[allow(dead_code)]
-    host: Arc<dyn Host>,
+    shared: Arc<manager::Shared>,
 }
 
 impl PluginManager {
     pub fn new(dir: PathBuf, host: Arc<dyn Host>) -> Self {
-        Self { dir, host }
+        Self::with_registry(dir, host, npm::REGISTRY)
+    }
+    /// Uses another npm registry.
+    pub fn with_registry(dir: PathBuf, host: Arc<dyn Host>, registry: &str) -> Self {
+        let shared = Arc::new(manager::Shared::new(dir.clone(), host, registry));
+        Self { dir, shared }
     }
     pub fn dir(&self) -> &Path {
         &self.dir
     }
-    /// Reads from disk; no network.
+    /// Reads from disk; no network. Runs each plugin's module code once to learn its services.
     pub fn installed(&self) -> Vec<PluginInfo> {
-        Vec::new()
+        self.shared.installed()
     }
-    /// npm packages with the `kap-plugin` keyword.
+    /// npm packages with the `kap-plugin` keyword. Installed ones are included with their installed
+    /// version; `latest_version` is the one on npm.
     pub fn search(&self) -> Result<Vec<PluginInfo>> {
-        Ok(Vec::new())
+        self.shared.search()
     }
-    pub fn install(&self, _name: &str) -> Result<PluginInfo> {
-        Err(Error::Unsupported("plugins".into()))
+    /// Installs the latest version. On failure an installed version stays as it was.
+    pub fn install(&self, name: &str) -> Result<PluginInfo> {
+        self.shared.install(name)
     }
-    pub fn uninstall(&self, _name: &str) -> Result<()> {
-        Err(Error::Unsupported("plugins".into()))
+    /// Also removes the plugin's settings.
+    pub fn uninstall(&self, name: &str) -> Result<()> {
+        self.shared.uninstall(name)
     }
-    pub fn config(&self, _plugin: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
-        Ok(Default::default())
+    /// Saved values, with defaults for the rest.
+    pub fn config(&self, plugin: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
+        self.shared.config(plugin)
     }
-    /// Validates against the service schema before saving.
-    pub fn set_config(&self, _plugin: &str, _key: &str, _value: serde_json::Value) -> Result<()> {
-        Err(Error::Unsupported("plugins".into()))
+    /// Validates against the service schema before saving. `null` resets to the default.
+    pub fn set_config(&self, plugin: &str, key: &str, value: serde_json::Value) -> Result<()> {
+        self.shared.set_config(plugin, key, value)
     }
     /// Whether every required value of the service is present and valid.
-    pub fn is_configured(&self, _plugin: &str, _service: &str) -> bool {
-        false
+    pub fn is_configured(&self, plugin: &str, service: &str) -> bool {
+        self.shared.is_configured(plugin, service)
     }
     pub fn config_file(&self, plugin: &str) -> PathBuf {
         self.dir.join("config").join(format!("{plugin}.json"))
     }
-    pub fn share(&self, _plugin: &str, _service: &str, _request: ShareRequest) -> Result<()> {
-        Err(Error::Unsupported("plugins".into()))
+    pub fn share(&self, plugin: &str, service: &str, request: ShareRequest) -> Result<()> {
+        self.shared.share(plugin, service, request)
     }
-    pub fn edit(&self, _plugin: &str, _service: &str, _request: EditRequest) -> Result<()> {
-        Err(Error::Unsupported("plugins".into()))
+    pub fn edit(&self, plugin: &str, service: &str, request: EditRequest) -> Result<()> {
+        self.shared.edit(plugin, service, request)
     }
+    /// The plugin keeps running between the hooks of one recording, until `DidStop`.
     pub fn record_hook(
         &self,
-        _plugin: &str,
-        _service: &str,
-        _hook: RecordHook,
-        _options: &kap_core::CaptureOptions,
-        _state: serde_json::Value,
+        plugin: &str,
+        service: &str,
+        hook: RecordHook,
+        options: &kap_core::CaptureOptions,
+        state: serde_json::Value,
     ) -> Result<RecordOutcome> {
-        Err(Error::Unsupported("plugins".into()))
+        self.shared
+            .record_hook(plugin, service, hook, options, state)
     }
     /// Delivers `kap://plugins/<name>/<rest>` to a waiting `waitForDeepLink`.
-    pub fn deep_link(&self, _plugin: &str, _path: &str) {}
+    pub fn deep_link(&self, plugin: &str, path: &str) {
+        self.shared.deep_link(plugin, path);
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
 }
