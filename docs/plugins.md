@@ -71,7 +71,7 @@ Other differences from Kap 3:
 
 - Clicks on notifications are not reported, so the `action` of `.notify(text, action)` is never called.
 - `dialog.showMessageBox()` shows a notification instead and answers with the cancel button. File dialogs answer that they were canceled.
-- `apertureOptions.cropArea` is missing when the whole screen is recorded, and its `y` is measured from the top of the screen instead of the bottom.
+- `apertureOptions.cropArea` is missing when the whole screen is recorded.
 - All hooks of one recording share a running plugin. Everything else starts the plugin anew, so keep data in `config` rather than in variables.
 - A hook may take up to two minutes, and loading the plugin up to 20 seconds. The actions of share and edit services have no limit.
 

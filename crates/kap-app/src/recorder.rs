@@ -118,6 +118,7 @@ pub struct Recorder {
     slot: Slot,
     /// The wanted pause state, so quick toggles settle on the last one.
     pause_wanted: Arc<AtomicBool>,
+    /// What plugins are told, see [`for_plugins`].
     options: Option<CaptureOptions>,
     name: Option<String>,
     /// Only used on the UI thread: a lock would freeze it while a hook runs.
@@ -301,7 +302,7 @@ async fn launch(target: Target, cx: &mut AsyncApp) -> Result<()> {
         .await?;
     cx.update(|cx| {
         Recorder::global(cx).update(cx, |recorder, _| {
-            recorder.options = Some(options.clone());
+            recorder.options = Some(for_plugins(&options, target.display));
             recorder.services = services;
         })
     });
@@ -332,6 +333,16 @@ async fn launch(target: Target, cx: &mut AsyncApp) -> Result<()> {
         Ok(())
     })
     .await
+}
+
+/// Plugins expect the area as Kap 3 gave it to its recorder: `y` is the distance between the
+/// bottom edges of the area and the display.
+fn for_plugins(options: &CaptureOptions, display: Rect) -> CaptureOptions {
+    let mut options = options.clone();
+    if let Some(crop) = &mut options.crop {
+        crop.y = display.height - (crop.y + crop.height);
+    }
+    options
 }
 
 fn display_id(target: Target, backend: &dyn Backend) -> Result<u64> {
@@ -941,6 +952,45 @@ mod tests {
         assert_eq!(services[0].title, "Do/it");
         assert!(marker("kap-on").exists());
         assert!(!marker("kap-off").exists());
+    }
+
+    #[gpui::test]
+    fn plugins_get_the_area_from_the_bottom(cx: &mut TestAppContext) {
+        setup(cx);
+        cx.run_until_parked();
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let crop = Some(rect(10., 100., 300., 200.));
+        cx.update(|cx| {
+            let code = "exports.recordServices = [{title: 'Name', willStartRecording(context) {
+                const {x, y, width, height} = context.apertureOptions.cropArea;
+                context.setRecordingName([x, y, width, height].join());
+            }}];";
+            let plugins = plugins_in(AppState::global(cx).plugins.dir());
+            add_plugin(&plugins, "kap-name", code);
+            cx.global_mut::<AppState>().plugins = plugins;
+            state::update_settings(cx, |settings| {
+                settings.enabled_record_services = vec!["kap-name/Name".into()];
+            });
+            let target = Target {
+                // The position of the display must not matter.
+                display: rect(1920., 50., 1920., 1080.),
+                crop,
+                ..Default::default()
+            };
+            start(target, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let history = AppState::global(cx).history.read(cx);
+            let active = history.active().unwrap();
+            assert_eq!(active.name.as_deref(), Some("10,780,300,200"));
+            assert_eq!(active.options.crop, crop, "the capture is unchanged");
+        });
     }
 
     #[gpui::test]
