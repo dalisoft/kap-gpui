@@ -479,6 +479,9 @@ fn set_paused(paused: bool, cx: &mut App) {
     .detach();
 }
 
+/// How long the editor waits for `didStopRecording` hooks, which may name the recording.
+const NAMING_TIME: Duration = Duration::from_secs(1);
+
 /// Finalizes the file, tells plugins and opens the editor.
 async fn finish(cx: &mut AsyncApp) {
     let (slot, start_hooks) = cx.update(|cx| {
@@ -494,10 +497,17 @@ async fn finish(cx: &mut AsyncApp) {
             slot.take().map(|recording| recording.stop())
         })
         .await;
-    if let Some(hooks) = start_hooks {
-        hooks.await;
-    }
-    run_hooks(RecordHook::DidStop, cx).await;
+    let mut hooks = cx.spawn(async move |cx| {
+        if let Some(hooks) = start_hooks {
+            hooks.await;
+        }
+        run_hooks(RecordHook::DidStop, cx).await;
+    });
+    let executor = cx.background_executor().clone();
+    let hooks_done = (&mut hooks)
+        .with_timeout(NAMING_TIME, &executor)
+        .await
+        .is_ok();
     cx.update(|cx| {
         // `None`: quitting already finished it.
         let opened = match result {
@@ -510,11 +520,16 @@ async fn finish(cx: &mut AsyncApp) {
             None => None,
         };
         let quitting = Recorder::global(cx).read(cx).quitting;
-        settle(cx);
         if let (Some((file, name)), false) = (opened, quitting) {
+            // Hooks may still run, and the overlay would cover the editor until they are done.
+            cropper::close(cx);
             editor::open(file, name, cx);
         }
     });
+    if !hooks_done {
+        hooks.await;
+    }
+    cx.update(settle);
 }
 
 /// Moves the active recording to the history and returns its file and name.
