@@ -121,8 +121,8 @@ impl Tools {
             _ => None,
         };
         let partial = Partial::new(output)?;
-        // Formats that decode from the beginning and trim the output. H.264 seeks by itself, and
-        // `gif` only for its palette.
+        // Formats that decode from the beginning and trim the output. H.264 and GIF seek by
+        // themselves.
         let trims = match options.format {
             Format::Hevc | Format::Av1 | Format::Webm => needs_resize(options),
             Format::Apng => options.should_crop,
@@ -273,16 +273,24 @@ impl Tools {
             label: CONVERTING.into(),
             ..Default::default()
         });
-        let mut args = if trims_start(options) {
+        let seek = if trims_start(options) {
             self.seek(options, cancel)?
         } else {
             Vec::new()
         };
+        let mut args = seek.clone();
         args.extend(palette_args(options, &palette));
         self.own(&args, options, CONVERTING, &|_| {}, cancel)?;
         // Sometimes if the clip is too short or fps too low, the palette is not generated.
         let palette = palette.exists().then_some(palette);
-        let args = gif_args(options, palette.as_deref(), settings.loop_exports, output);
+        // Without the seek this pass also dithers every frame before the trim.
+        let mut args = seek;
+        args.extend(gif_args(
+            options,
+            palette.as_deref(),
+            settings.loop_exports,
+            output,
+        ));
         self.own(&args, options, CONVERTING, progress, cancel)?;
 
         let Some(gifsicle) = &self.gifsicle else {
