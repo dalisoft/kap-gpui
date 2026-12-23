@@ -73,7 +73,11 @@ case "$os-$arch" in
       target=win64 hash=65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4
     fi
     download $btbn-$target-gpl-shared-9.1.zip $hash "$work/ffmpeg.zip"
-    unzip -q "$work/ffmpeg.zip" -d "$work"
+    if command -v unzip >/dev/null; then
+      unzip -q "$work/ffmpeg.zip" -d "$work"
+    else # Git Bash has no unzip, but the tar of Windows reads zip files.
+      (cd "$work" && "$(cygpath "$SYSTEMROOT")/System32/tar.exe" -xf ffmpeg.zip)
+    fi
     cp "$work"/ffmpeg-*/bin/ffmpeg.exe "$work"/ffmpeg-*/bin/ffprobe.exe "$work"/ffmpeg-*/bin/*.dll "$dir/"
     ;;
 esac
