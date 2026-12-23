@@ -6,7 +6,7 @@ Kap GPUI is a fork of [Kap](https://github.com/wulkano/kap), rewritten from Elec
 
 1. **Small files with high quality.** This is the key feature of Kap. Nothing may make exports larger or worse without the maintainer's approval.
 2. **The look of Kap 3, 1:1.** Windows, menus, icons, colors and behavior stay the same. Users should only notice that it is faster.
-3. **Fast and light**, but never at the cost of security or privacy.
+3. **Fast and light**, but never at the cost of security or privacy. Speed comes first: make the app smaller only in ways that don't make it slower, and measure both.
 4. **Works everywhere without setup.** Hardware is detected, with software as the fallback.
 
 ## Decisions
@@ -28,6 +28,7 @@ Don't change these without asking.
 | Screen permission on macOS | The selection opens without it. Kap asks when recording starts, and stays open while the user grants it |
 | Apple silicon | Everything in the package runs natively, without Rosetta |
 | Plugins | Kap 3 plugins run in the built-in runtime (Oxc and a JavaScript engine), without Node.js or npm, and with limits on memory, output and time |
+| FFmpeg | Kap's own small build, inside the app. It isn't downloaded later, taken from Homebrew or published as a release of its own |
 | Recordings | Readable only by the user who made them |
 
 Hardware encoding makes larger files than x265 at the same quality. That is known and accepted, because software encoding is one switch away.
