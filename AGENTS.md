@@ -19,6 +19,7 @@ Don't change these without asking.
 | Recording | 30 fps by default, 60 fps is optional |
 | Hardware encoding and decoding | Both on by default, as two separate switches in Preferences |
 | Apple hardware encoding | VideoToolbox at quality 50 |
+| Intel Macs | Hardware decoding, software encoding. FFmpeg has no quality mode for their encoders, and a fixed bitrate makes files several times larger |
 | Software encoding | As in Kap 3: for H.265, x265 `medium` at CRF 28. Faster presets were tested and declined |
 | GIF | The arguments of Kap 3, without gifsicle's `-O3` |
 | Hardware on other systems | NVIDIA NVENC/NVDEC, Intel Quick Sync, AMD AMF and VA-API. A backend is used only after it passes a real test encode |

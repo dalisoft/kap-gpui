@@ -40,7 +40,8 @@ Both are on by default and can be turned off in Preferences. Kap makes a short t
 
 | Hardware | Encoder | Decoder | Systems |
 | --- | --- | --- | --- |
-| Apple | VideoToolbox | VideoToolbox (Apple silicon) | macOS |
+| Apple silicon | VideoToolbox | VideoToolbox | macOS |
+| Intel Macs: Quick Sync, AMD graphics or T2 chip | Software, for small files | VideoToolbox | macOS |
 | NVIDIA | NVENC | NVDEC | Linux, Windows |
 | Intel | Quick Sync | Quick Sync | Linux, Windows |
 | AMD, including Ryzen integrated graphics | AMF | D3D11VA | Windows |
