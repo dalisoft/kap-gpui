@@ -1,8 +1,8 @@
 # Lints, tests and packages Kap, and releases it from main.
 #
-# lint -> test -> build-macos, build-linux and build-windows at the same time -> release
+# lint -> test -> version -> build-macos, build-linux and build-windows at the same time -> release
 #
-# The first two run on Linux, so that a mistake is found before the expensive computers start. The
+# The first three run on Linux, so that a mistake is found before the expensive computers start. The
 # Mac and Windows lint and test again, for the code that only they compile. As in the original Kap,
 # the Mac makes Kap-x64.dmg and Kap-arm64.dmg.
 #
@@ -218,16 +218,11 @@ jobs:
     environment: *env
     steps:
       - checkout: { method: full }
-      - run:
-          name: Check the commit messages
-          command: |
-            if [ "$CIRCLE_BRANCH" != main ]; then scripts/check-commits.sh origin/main..HEAD; fi
       - fetch-release-me
       - run:
           name: Find the next version
           command: |
             touch next-version
-            if [ "$CIRCLE_BRANCH" != main ]; then exit; fi
             log=$(bash .release-me/release.sh --plugins=git --dry-run $RELEASE_OPTIONS)
             echo "$log"
             echo "$log" | sed -n 's/.*Skipped Git tag \[v\(.*\)\] in DRY-RUN mode.*/\1/p' >next-version
@@ -237,7 +232,11 @@ jobs:
   lint:
     <<: *linux
     steps:
-      - checkout
+      - checkout: { method: full }
+      - run:
+          name: Check the commit messages
+          command: |
+            if [ "$CIRCLE_BRANCH" != main ]; then scripts/check-commits.sh origin/main..HEAD; fi
       - linux-libraries
       - install-rust
       - run:
@@ -340,12 +339,12 @@ jobs:
 workflows:
   build:
     jobs:
-      - version
       - lint
       - test: { requires: [lint] }
-      - build-macos: { requires: [version, test], filters: { branches: { only: main } } }
-      - build-linux: { requires: [version, test], filters: { branches: { only: main } } }
-      - build-windows: { requires: [version, test], filters: { branches: { only: main } } }
+      - version: { requires: [test], filters: { branches: { only: main } } }
+      - build-macos: { requires: [version], filters: { branches: { only: main } } }
+      - build-linux: { requires: [version], filters: { branches: { only: main } } }
+      - build-windows: { requires: [version], filters: { branches: { only: main } } }
       - release:
           requires: [build-macos, build-linux, build-windows]
           context: kap-gpui-release
