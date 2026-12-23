@@ -3,6 +3,7 @@
 use crate::compile::{self, Compiled, ImportKind};
 use serde_json::Value;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs,
     path::{Component, Path, PathBuf},
@@ -90,6 +91,100 @@ pub enum Resolved {
 
 type CompileCache = Mutex<HashMap<PathBuf, Arc<Result<Compiled, String>>>>;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    File,
+    Folder,
+    Missing,
+}
+
+impl Kind {
+    fn of(data: std::io::Result<fs::Metadata>) -> Self {
+        match data {
+            Ok(data) if data.is_file() => Self::File,
+            Ok(data) if data.is_dir() => Self::Folder,
+            _ => Self::Missing,
+        }
+    }
+}
+
+/// Questions to the file system about one resolution. `problems` resolves thousands of imports in
+/// one go, so there each path is only looked up once. While a plugin runs nothing is remembered: it
+/// may create and move files.
+#[derive(Default)]
+struct Lookup {
+    remember: bool,
+    /// The kind of a path, and whether it is a link.
+    kinds: RefCell<HashMap<PathBuf, (Kind, bool)>>,
+    folders: RefCell<HashMap<PathBuf, PathBuf>>,
+}
+
+impl Lookup {
+    fn kind(&self, path: &Path) -> Kind {
+        if !self.remember {
+            return Kind::of(fs::metadata(path));
+        }
+        if let Some((kind, _)) = self.kinds.borrow().get(path) {
+            return *kind;
+        }
+        let data = fs::symlink_metadata(path);
+        let link = data.as_ref().is_ok_and(fs::Metadata::is_symlink);
+        let kind = Kind::of(if link { fs::metadata(path) } else { data });
+        let known = (kind, link);
+        self.kinds.borrow_mut().insert(path.to_owned(), known);
+        kind
+    }
+
+    fn is_folder(&self, path: &Path) -> bool {
+        self.kind(path) == Kind::Folder
+    }
+
+    fn existing(&self, path: PathBuf) -> Option<PathBuf> {
+        (self.kind(&path) == Kind::File).then_some(path)
+    }
+
+    fn file(&self, path: &Path) -> Option<PathBuf> {
+        if self.kind(path) == Kind::File {
+            return Some(path.to_owned());
+        }
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        if let Some(found) = EXTENSIONS
+            .iter()
+            .find_map(|extension| self.existing(path.with_file_name(format!("{name}.{extension}"))))
+        {
+            return Some(found);
+        }
+        // TypeScript sources import each other by their compiled names.
+        let (stem, extension) = name.rsplit_once('.')?;
+        let typescript: &[&str] = match extension {
+            "js" => &["ts", "tsx"],
+            "mjs" => &["mts"],
+            "cjs" => &["cts"],
+            _ => &[],
+        };
+        typescript
+            .iter()
+            .find_map(|extension| self.existing(path.with_file_name(format!("{stem}.{extension}"))))
+    }
+
+    /// `path` without links. That needs a system call for every parent, so files known not to be
+    /// links share the answer for their folder.
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        if let Some((Kind::File, false)) = self.kinds.borrow().get(path)
+            && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        {
+            if let Some(folder) = self.folders.borrow().get(parent) {
+                return Ok(folder.join(name));
+            }
+            let folder = canonicalize(parent)?;
+            let path = folder.join(name);
+            self.folders.borrow_mut().insert(parent.to_owned(), folder);
+            return Ok(path);
+        }
+        canonicalize(path)
+    }
+}
+
 pub struct Resolver {
     root: PathBuf,
     packages: Mutex<HashMap<PathBuf, Option<Arc<Value>>>>,
@@ -117,6 +212,16 @@ impl Resolver {
         specifier: &str,
         kind: ImportKind,
     ) -> Result<Resolved, String> {
+        self.resolve_with(&Lookup::default(), from, specifier, kind)
+    }
+
+    fn resolve_with(
+        &self,
+        lookup: &Lookup,
+        from: &Path,
+        specifier: &str,
+        kind: ImportKind,
+    ) -> Result<Resolved, String> {
         let bare = specifier.strip_prefix("node:").unwrap_or(specifier);
         if specifier == "electron" || SUPPORTED.contains(&bare) || STUBBED.contains(&bare) {
             // Browserify-style packages such as `url/` or `events/` don't match, as in Node.
@@ -138,11 +243,13 @@ impl Resolver {
         if relative || Path::new(specifier).is_absolute() {
             let path = normalize(&directory.join(specifier));
             let found = if specifier.ends_with('/') || matches!(specifier, "." | "..") {
-                self.directory(&path)
+                self.directory(lookup, &path)
             } else {
-                self.file_or_directory(&path)
+                self.file_or_directory(lookup, &path)
             };
-            return self.confine(found.ok_or_else(missing)?).map(Resolved::File);
+            return self
+                .confine(lookup, found.ok_or_else(missing)?)
+                .map(Resolved::File);
         }
         if specifier.starts_with('#') {
             let (package, json) = self.scope(directory).ok_or_else(missing)?;
@@ -151,10 +258,11 @@ impl Resolver {
                 .and_then(|map| subpath(map, specifier, kind))
                 .ok_or_else(missing)?;
             return if target.starts_with("./") {
-                let path = self.file_or_directory(&normalize(&package.join(target)));
-                self.confine(path.ok_or_else(missing)?).map(Resolved::File)
+                let path = self.file_or_directory(lookup, &normalize(&package.join(target)));
+                self.confine(lookup, path.ok_or_else(missing)?)
+                    .map(Resolved::File)
             } else {
-                self.resolve(&package.join("package.json"), &target, kind)
+                self.resolve_with(lookup, &package.join("package.json"), &target, kind)
             };
         }
 
@@ -171,9 +279,9 @@ impl Resolver {
             && json.get("exports").is_some()
         {
             let found = self
-                .package_file(&package, rest, kind)
+                .package_file(lookup, &package, rest, kind)
                 .ok_or_else(missing)?;
-            return self.confine(found).map(Resolved::File);
+            return self.confine(lookup, found).map(Resolved::File);
         }
         for ancestor in directory.ancestors() {
             if !ancestor.starts_with(&self.root) {
@@ -182,9 +290,14 @@ impl Resolver {
             if ancestor.file_name().is_some_and(|n| n == "node_modules") {
                 continue;
             }
-            let package = ancestor.join("node_modules").join(name);
-            if let Some(found) = self.package_file(&package, rest, kind) {
-                return self.confine(found).map(Resolved::File);
+            let packages = ancestor.join("node_modules");
+            // Most folders have none, so don't look for every possible file in it.
+            if !lookup.is_folder(&packages) {
+                continue;
+            }
+            let package = packages.join(name);
+            if let Some(found) = self.package_file(lookup, &package, rest, kind) {
+                return self.confine(lookup, found).map(Resolved::File);
             }
         }
         if UNSUPPORTED.contains(&bare) {
@@ -195,13 +308,20 @@ impl Resolver {
 
     /// The file that `import` or `require` of a whole package loads.
     pub fn entry(&self, package: &Path) -> Option<PathBuf> {
+        let lookup = Lookup::default();
         [ImportKind::Require, ImportKind::Import]
             .into_iter()
-            .find_map(|kind| self.package_file(package, "", kind))
-            .and_then(|path| self.confine(path).ok())
+            .find_map(|kind| self.package_file(&lookup, package, "", kind))
+            .and_then(|path| self.confine(&lookup, path).ok())
     }
 
-    fn package_file(&self, package: &Path, rest: &str, kind: ImportKind) -> Option<PathBuf> {
+    fn package_file(
+        &self,
+        lookup: &Lookup,
+        package: &Path,
+        rest: &str,
+        kind: ImportKind,
+    ) -> Option<PathBuf> {
         if let Some(exports) = self
             .package(package)
             .as_ref()
@@ -214,22 +334,24 @@ impl Resolver {
                 format!("./{rest}")
             };
             let target = subpath(exports, &key, kind)?;
-            return existing(normalize(&package.join(target)));
+            return lookup.existing(normalize(&package.join(target)));
         }
         if rest.is_empty() {
-            self.directory(package)
-                .or_else(|| existing(package.with_extension("js")))
+            self.directory(lookup, package)
+                .or_else(|| lookup.existing(package.with_extension("js")))
+        } else if !lookup.is_folder(package) {
+            None
         } else {
-            self.file_or_directory(&normalize(&package.join(rest)))
+            self.file_or_directory(lookup, &normalize(&package.join(rest)))
         }
     }
 
-    fn file_or_directory(&self, path: &Path) -> Option<PathBuf> {
-        file(path).or_else(|| self.directory(path))
+    fn file_or_directory(&self, lookup: &Lookup, path: &Path) -> Option<PathBuf> {
+        lookup.file(path).or_else(|| self.directory(lookup, path))
     }
 
-    fn directory(&self, path: &Path) -> Option<PathBuf> {
-        if !path.is_dir() {
+    fn directory(&self, lookup: &Lookup, path: &Path) -> Option<PathBuf> {
+        if !lookup.is_folder(path) {
             return None;
         }
         let json = self.package(path);
@@ -240,18 +362,22 @@ impl Resolver {
             .filter(|main| !main.is_empty());
         main.and_then(|main| {
             let main = normalize(&path.join(main));
-            file(&main).or_else(|| file(&main.join("index")))
+            lookup
+                .file(&main)
+                .or_else(|| lookup.file(&main.join("index")))
         })
-        .or_else(|| file(&path.join("index")))
+        .or_else(|| lookup.file(&path.join("index")))
         .or_else(|| {
             // Newer ES module packages may only declare `module`.
             let module = json.as_ref()?.get("module")?.as_str()?;
-            file(&normalize(&path.join(module)))
+            lookup.file(&normalize(&path.join(module)))
         })
     }
 
-    fn confine(&self, path: PathBuf) -> Result<PathBuf, String> {
-        let path = canonicalize(&path).map_err(|error| error.to_string())?;
+    fn confine(&self, lookup: &Lookup, path: PathBuf) -> Result<PathBuf, String> {
+        let path = lookup
+            .canonicalize(&path)
+            .map_err(|error| error.to_string())?;
         if path.starts_with(&self.root) {
             Ok(path)
         } else {
@@ -265,6 +391,9 @@ impl Resolver {
     /// Parsed package.json of exactly this directory.
     pub fn package(&self, directory: &Path) -> Option<Arc<Value>> {
         let mut packages = self.packages.lock().unwrap();
+        if let Some(known) = packages.get(directory) {
+            return known.clone();
+        }
         packages
             .entry(directory.to_owned())
             .or_insert_with(|| {
@@ -317,7 +446,12 @@ impl Resolver {
     /// unconditionally anywhere, and any unsupported use in the plugin's own files.
     pub fn problems(&self, entry: &Path) -> Vec<String> {
         let mut problems: Vec<String> = Vec::new();
+        let lookup = Lookup {
+            remember: true,
+            ..Lookup::default()
+        };
         let mut seen = std::collections::HashSet::new();
+        let is_own = self.own_files(entry);
         // Whether loading the plugin always loads this file.
         let mut queue = vec![(entry.to_owned(), true)];
         while let Some((path, always)) = queue.pop() {
@@ -326,7 +460,7 @@ impl Resolver {
             {
                 continue;
             }
-            let own = self.is_own(entry, &path);
+            let own = is_own(&path);
             let mut report = |problem: String| {
                 if !problems.contains(&problem) {
                     problems.push(problem);
@@ -361,7 +495,7 @@ impl Resolver {
             }
             for import in &compiled.imports {
                 let needed = !import.guarded && (own || (always && !import.conditional));
-                match self.resolve(&path, &import.specifier, import.kind) {
+                match self.resolve_with(&lookup, &path, &import.specifier, import.kind) {
                     Ok(Resolved::File(next)) => {
                         if own && !import.guarded && is_package(&next, "ws") {
                             report("needs WebSockets (ws), which are not supported".into());
@@ -384,8 +518,8 @@ impl Resolver {
         problems
     }
 
-    /// Part of the plugin itself rather than of a dependency.
-    fn is_own(&self, entry: &Path, path: &Path) -> bool {
+    /// Tells which files are part of the plugin itself rather than of a dependency.
+    fn own_files(&self, entry: &Path) -> impl Fn(&Path) -> bool {
         let depth = |path: &Path| {
             path.components()
                 .filter(|c| c.as_os_str() == "node_modules")
@@ -395,7 +529,8 @@ impl Resolver {
             .parent()
             .and_then(|directory| self.scope(directory))
             .map_or_else(|| self.root.clone(), |(path, _)| path);
-        path.starts_with(&package) && depth(path) == depth(entry)
+        let own = depth(entry);
+        move |path| path.starts_with(&package) && depth(path) == own
     }
 }
 
@@ -410,34 +545,6 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-fn existing(path: PathBuf) -> Option<PathBuf> {
-    path.is_file().then_some(path)
-}
-
-fn file(path: &Path) -> Option<PathBuf> {
-    if path.is_file() {
-        return Some(path.to_owned());
-    }
-    let name = path.file_name()?.to_string_lossy().into_owned();
-    if let Some(found) = EXTENSIONS
-        .iter()
-        .find_map(|extension| existing(path.with_file_name(format!("{name}.{extension}"))))
-    {
-        return Some(found);
-    }
-    // TypeScript sources import each other by their compiled names.
-    let (stem, extension) = name.rsplit_once('.')?;
-    let typescript: &[&str] = match extension {
-        "js" => &["ts", "tsx"],
-        "mjs" => &["mts"],
-        "cjs" => &["cts"],
-        _ => &[],
-    };
-    typescript
-        .iter()
-        .find_map(|extension| existing(path.with_file_name(format!("{stem}.{extension}"))))
 }
 
 /// Looks `key` up in an `exports` or `imports` map.
@@ -626,5 +733,65 @@ mod tests {
         assert!(problems.contains("“cluster”"), "{problems}");
         assert!(!problems.contains("worker_threads"), "{problems}");
         assert!(!problems.contains("nope"), "{problems}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remembers_links_correctly() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("x.js"), "").unwrap();
+        let (_dir, resolver) = tree(&[
+            ("node_modules/p/index.js", ""),
+            ("node_modules/p/lib/a.js", ""),
+            ("node_modules/p/lib/b.js", ""),
+            ("node_modules/.store/dep/index.js", ""),
+        ]);
+        let modules = resolver.root().join("node_modules");
+        symlink(outside.path(), modules.join("p/out")).unwrap();
+        symlink(outside.path().join("x.js"), modules.join("p/lib/x.js")).unwrap();
+        symlink("a.js", modules.join("p/lib/alias.js")).unwrap();
+        symlink("lib", modules.join("p/linked")).unwrap();
+        symlink(".store/dep", modules.join("dep")).unwrap();
+        let from = modules.join("p/index.js");
+        let lookup = Lookup {
+            remember: true,
+            ..Lookup::default()
+        };
+        // Twice, so that the second round only sees remembered answers.
+        for _ in 0..2 {
+            for (specifier, expected) in [
+                ("./lib/a", Some("p/lib/a.js")),
+                ("./lib/alias", Some("p/lib/a.js")),
+                ("./linked/b", Some("p/lib/b.js")),
+                ("dep", Some(".store/dep/index.js")),
+                ("./lib/x", None),
+                ("./out/x", None),
+                ("./lib/../out/x", None),
+                ("./lib/none", None),
+            ] {
+                let found = resolver.resolve_with(&lookup, &from, specifier, ImportKind::Require);
+                assert_eq!(
+                    found,
+                    resolver.resolve(&from, specifier, ImportKind::Require)
+                );
+                let expected = expected.map(|path| Resolved::File(modules.join(path)));
+                assert_eq!(found.ok(), expected, "{specifier}");
+            }
+        }
+    }
+
+    #[test]
+    fn sees_files_created_later() {
+        let (_dir, resolver) = tree(&[("node_modules/p/index.js", "require('./late')")]);
+        let entry = resolver.root().join("node_modules/p/index.js");
+        let late = entry.with_file_name("late.js");
+        assert_eq!(resolver.problems(&entry).len(), 1);
+        fs::write(&late, "").unwrap();
+        assert!(resolver.problems(&entry).is_empty());
+        let found = || resolver.resolve(&entry, "./late", ImportKind::Require);
+        assert_eq!(found(), Ok(Resolved::File(late.clone())));
+        fs::remove_file(&late).unwrap();
+        assert!(found().is_err());
     }
 }
