@@ -171,6 +171,9 @@ jobs:
       - run:
           name: Install libraries
           command: |
+            # It asks which services to restart after each installation, and waits for an answer.
+            sudo apt-get purge -y needrestart
+            echo 'debconf debconf/frontend select Noninteractive' | sudo debconf-set-selections
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends pkg-config cmake clang libclang-dev mold \
               libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev \
