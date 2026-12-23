@@ -7,7 +7,7 @@
 # these run on main only, and only when there is something to release. Linux checks every push.
 # For changes that need no build at all, put [skip ci] in the commit message.
 #
-# Releases need a context named kap-release with a GITHUB_TOKEN that may write the contents of
+# Releases need a context named kap-gpui-release with a GITHUB_TOKEN that may write the contents of
 # this repository.
 version: 2.1
 
@@ -252,5 +252,5 @@ workflows:
       - build-windows: { requires: [version], filters: { branches: { only: main } } }
       - release:
           requires: [build, build-linux, build-windows]
-          context: kap-release
+          context: kap-gpui-release
           filters: { branches: { only: main } }
