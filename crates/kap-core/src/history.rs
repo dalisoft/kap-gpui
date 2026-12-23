@@ -75,10 +75,16 @@ impl History {
 
     /// Newest first, only files that still exist.
     pub fn recordings(&self) -> Vec<PastRecording> {
+        self.recent(usize::MAX)
+    }
+
+    /// The first `count` of `recordings`, without checking the files of the others.
+    pub fn recent(&self, count: usize) -> Vec<PastRecording> {
         self.state
             .recordings
             .iter()
             .filter(|recording| recording.file.exists())
+            .take(count)
             .cloned()
             .collect()
     }
@@ -338,9 +344,11 @@ mod tests {
             names.collect::<Vec<_>>()
         };
         assert_eq!(names(folder.load()), ["New name", "Some name"]);
+        assert_eq!(history.recent(1)[0].name, "New name");
         assert!(now() - history.recordings()[0].date < 60);
         fs::remove_file(folder.path("b.mp4")).unwrap();
         assert_eq!(names(folder.load()), ["Some name"]);
+        assert_eq!(folder.load().recent(1)[0].name, "Some name");
         // Starting a recording leaves the past ones alone, so one that comes back is listed again.
         history = folder.load();
         history
