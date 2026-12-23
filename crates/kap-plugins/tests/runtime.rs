@@ -33,3 +33,40 @@ fn lazy_globals_act_like_plain_ones() {
     );
     result.unwrap();
 }
+
+#[test]
+fn timers_keep_their_order() {
+    let (result, _) = Fixture::new().share(
+        r#"
+        const seen = [];
+        const busy = until => { const end = Date.now() + until; while (Date.now() < end); };
+        const add = (name, delay) => setTimeout(() => seen.push(name), delay);
+        add('c', 30);
+        add('a', 10);
+        add('b1', 20);
+        add('b2', 20);
+        const cleared = add('cleared', 25);
+        const postponed = add('postponed', 15);
+        setTimeout(() => {
+            clearTimeout(cleared);
+            postponed.refresh();
+            Promise.resolve().then(() => seen.push('job'));
+            setImmediate(() => seen.push('immediate'));
+        }, 5);
+        // All are due at once by now.
+        busy(60);
+        await new Promise(resolve => setTimeout(resolve, 60));
+        assert.deepStrictEqual(seen, ['job', 'immediate', 'a', 'b1', 'b2', 'c', 'postponed']);
+
+        let count = 0;
+        await new Promise(resolve => {
+            const interval = setInterval(() => {
+                if (++count === 3) { clearInterval(interval); setTimeout(resolve, 20); }
+            }, 2);
+        });
+        assert.strictEqual(count, 3);
+        await Promise.all(Array.from({length: 3000}, (_, index) => new Promise(resolve => setTimeout(resolve, index % 7))));
+        "#,
+    );
+    result.unwrap();
+}

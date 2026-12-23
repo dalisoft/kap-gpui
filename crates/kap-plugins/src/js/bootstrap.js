@@ -10,6 +10,8 @@
   // Rust runs `runTicks` and the promise jobs after every callback, like Node does.
   let ticks = [];
   const timers = new Map();
+  // Timers found due together, the first one last. Saves a search of all timers for each.
+  let due = [];
   let immediates = [];
   let nextTimer = 1;
   // Pending native operations by id. The process counts as busy while any is referenced.
@@ -91,16 +93,23 @@
       for (const item of batch) if (!item.cleared) guarded(item.callback, undefined, item.args);
       return 0;
     }
-    let next;
-    for (const timer of timers.values()) {
-      if (next === undefined || timer._due < next._due) next = timer;
+    const now = native.now();
+    if (due.length === 0) {
+      let next = Infinity;
+      for (const timer of timers.values()) {
+        if (timer._due <= now) due.push(timer);
+        else if (timer._due < next) next = timer._due;
+      }
+      if (due.length === 0) return next === Infinity ? -1 : next - now;
+      due.sort((a, b) => a._due - b._due).reverse();
     }
-    if (next === undefined) return -1;
-    const wait = next._due - native.now();
-    if (wait > 0) return wait;
-    if (next._repeat) next._due = native.now() + next._delay;
-    else timers.delete(next._id);
-    guarded(next._callback, next, next._args);
+    const timer = due.pop();
+    // Another callback may have cleared or postponed it.
+    if (timers.get(timer._id) === timer && timer._due <= now) {
+      if (timer._repeat) timer._due = now + timer._delay;
+      else timers.delete(timer._id);
+      guarded(timer._callback, timer, timer._args);
+    }
     return 0;
   };
 
