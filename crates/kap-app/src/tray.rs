@@ -107,7 +107,9 @@ pub fn init(cx: &mut App) {
         glyph: Glyph::Idle,
         menu,
     }));
-    let refresh = move |cx: &mut App| tray.borrow_mut().refresh(cx);
+    let refresh = move |cx: &mut App| {
+        tray.borrow_mut().refresh(cx);
+    };
     let state = AppState::global(cx);
     let (settings, history) = (state.settings.clone(), state.history.clone());
     let (recorder, microphones) = (Recorder::global(cx), commands::microphones(cx));
@@ -132,6 +134,7 @@ pub fn init(cx: &mut App) {
         move |_, cx| refresh(cx)
     })
     .detach();
+    crate::exports::observe(cx, refresh.clone());
     cx.observe(&recorder, move |_, cx| refresh(cx)).detach();
 }
 
@@ -150,6 +153,8 @@ fn handle(event: Event, cx: &mut App) {
         }
         Event::Click => match recorder::phase(cx) {
             Phase::Idle => cropper::toggle(cx),
+            #[cfg(target_os = "macos")]
+            Phase::Recording if crate::native::option_pressed() => recorder::pause(cx),
             Phase::Recording => recorder::stop(cx),
             // As in Kap 3: the paused icon continues.
             Phase::Paused => recorder::resume(cx),
@@ -198,6 +203,7 @@ mod platform {
         menu::{
             CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem,
             Submenu,
+            accelerator::{Accelerator, CMD_OR_CTRL, Code},
         },
     };
 
@@ -213,7 +219,9 @@ mod platform {
         #[cfg(target_os = "windows")]
         let image = on_tile(image);
         let (width, height) = image.dimensions();
-        Ok(tray_icon::Icon::from_rgba(image.into_raw(), width, height)?)
+        // The original's 16 points on macOS.
+        let icon = tray_icon::Icon::from_rgba_with_scale(image.into_raw(), width, height, 2.)?;
+        Ok(icon)
     }
 
     impl Icon {
@@ -308,15 +316,19 @@ mod platform {
                         label,
                         command,
                         checked,
+                        enabled,
+                        key,
+                        ..
                     } => {
+                        let key = key.and_then(accelerator);
                         let id = MenuId::new(commands.len().to_string());
                         commands.push(command.clone());
                         let label = escape(label);
                         match checked {
                             Some(checked) => {
-                                Box::new(CheckMenuItem::with_id(id, label, true, *checked, None))
+                                Box::new(CheckMenuItem::with_id(id, label, *enabled, *checked, key))
                             }
-                            None => Box::new(MenuItem::with_id(id, label, true, None)),
+                            None => Box::new(MenuItem::with_id(id, label, *enabled, key)),
                         }
                     }
                     Entry::Submenu { label, entries } => {
@@ -332,6 +344,16 @@ mod platform {
                 }
             })
             .collect()
+    }
+
+    fn accelerator(key: char) -> Option<Accelerator> {
+        let code = match key {
+            ',' => Code::Comma,
+            'o' => Code::KeyO,
+            'q' => Code::KeyQ,
+            _ => return None,
+        };
+        Some(Accelerator::new(CMD_OR_CTRL, code))
     }
 
     /// `&` marks a mnemonic, which recording and device names don't mean.
@@ -480,6 +502,8 @@ mod platform {
                     label,
                     command,
                     checked,
+                    enabled,
+                    ..
                 } => {
                     let command = command.clone();
                     let activate = Box::new(move |item: &mut Item| {
@@ -489,12 +513,14 @@ mod platform {
                         Some(checked) => CheckmarkItem {
                             label: escape(label),
                             checked: *checked,
+                            enabled: *enabled,
                             activate,
                             ..Default::default()
                         }
                         .into(),
                         None => StandardItem {
                             label: escape(label),
+                            enabled: *enabled,
                             activate,
                             ..Default::default()
                         }

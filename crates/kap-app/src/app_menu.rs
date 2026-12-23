@@ -1,23 +1,52 @@
-//! The macOS menu bar and the shortcuts every window has. Kap is an accessory app, so the bar is
-//! mostly invisible, but its shortcuts are what makes copy and paste work.
+//! The macOS menu bar and the shortcuts every window has. The bar is only visible
+//! while a window is open, but its shortcuts are what makes copy and paste work.
 use crate::{
     commands::{Command, Run},
-    dialog, native,
+    native,
 };
-use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, actions};
+use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, actions};
 use gpui_component::input;
 
-actions!(kap, [About, CloseWindow]);
+actions!(
+    kap,
+    [
+        CloseWindow,
+        Minimize,
+        Zoom,
+        BringAllToFront,
+        HideKap,
+        HideOthers,
+        ShowAll
+    ]
+);
 
-pub fn init(cx: &mut App) {
-    cx.on_action(|_: &About, cx| {
+pub fn show_about(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    {
+        cx.activate(true);
+        // AppKit may ask GPUI's windows right away, so GPUI must be done with this event.
+        cx.spawn(async |_| native::show_about_panel()).detach();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
         let version = concat!(
             "Version ",
             env!("CARGO_PKG_VERSION"),
             "\nCopyright © Wulkano"
         );
-        dialog::ask("Kap", version, &["OK"], cx).detach();
-    });
+        crate::dialog::ask("Kap", version, &["OK"], cx).detach();
+    }
+}
+
+fn with_window(cx: &mut App, act: impl FnOnce(&mut gpui::Window) + 'static) {
+    if let Some(window) = cx.active_window() {
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, _| act(window));
+        });
+    }
+}
+
+pub fn init(cx: &mut App) {
     // AppKit asks the window right away, so GPUI must be done with this event.
     cx.on_action(|_: &CloseWindow, cx| {
         cx.spawn(async |_| native::close_key_window()).detach();
@@ -35,17 +64,33 @@ pub fn init(cx: &mut App) {
     if !cfg!(target_os = "macos") {
         return;
     }
-    cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, None)]);
+    cx.on_action(|_: &Minimize, cx| with_window(cx, |window| window.minimize_window()));
+    cx.on_action(|_: &Zoom, cx| with_window(cx, |window| window.zoom_window()));
+    cx.on_action(|_: &BringAllToFront, cx| cx.activate(true));
+    cx.on_action(|_: &HideKap, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.bind_keys([
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-h", HideKap, None),
+        KeyBinding::new("cmd-alt-h", HideOthers, None),
+    ]);
     cx.set_menus([
         Menu::new("Kap").items([
-            MenuItem::action("About Kap", About),
+            MenuItem::action("About Kap", Run(Command::ShowAbout)),
             MenuItem::separator(),
             MenuItem::action("Preferences…", Run(Command::ShowPreferences)),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Kap", HideKap),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
             MenuItem::action("Quit Kap", Run(Command::Quit)),
         ]),
         Menu::new("File").items([
-            MenuItem::action("New Recording", Run(Command::NewRecording)),
             MenuItem::action("Open Video…", Run(Command::OpenVideo)),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
@@ -60,7 +105,18 @@ pub fn init(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
         ]),
-        Menu::new("Window").items([MenuItem::action("Exports", Run(Command::ShowExports))]),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", Zoom),
+            MenuItem::separator(),
+            MenuItem::action("Export History", Run(Command::ShowExports)),
+            MenuItem::separator(),
+            MenuItem::action("Bring All to Front", BringAllToFront),
+        ]),
+        Menu::new("Help").items([MenuItem::action(
+            "Send Feedback…",
+            Run(Command::SendFeedback),
+        )]),
     ]);
 }
 

@@ -82,6 +82,18 @@ fn is_window_active(cx: &mut App) -> bool {
     window::is_active(&WINDOW.into(), cx)
 }
 
+/// Whether the exports window has something to show.
+pub fn has_any(cx: &App) -> bool {
+    manager(cx).is_some_and(|manager| !manager.read(cx).exports().is_empty())
+}
+
+/// Calls back whenever an export is added or changes.
+pub fn observe(cx: &mut App, mut changed: impl FnMut(&mut App) + 'static) {
+    if let Some(manager) = manager(cx) {
+        cx.observe(&manager, move |_, cx| changed(cx)).detach();
+    }
+}
+
 pub fn has_running(cx: &App) -> bool {
     manager(cx).is_some_and(|manager| manager.read(cx).has_active())
 }

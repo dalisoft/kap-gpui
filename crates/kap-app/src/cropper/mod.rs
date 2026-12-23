@@ -10,35 +10,34 @@ mod tests;
 mod widgets;
 
 use crate::{
+    commands::{self, Command, Entry},
+    dialog,
     native::{self, NativeWindow},
     recorder::{self, Phase, Recorder},
+    state,
 };
-use geometry::{best_overlap, to_local};
+use geometry::{Ratio, best_overlap, to_local};
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, DisplayId, Entity, Global, RenderImage,
-    Styled as _, Subscription, Task, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, DisplayId, Entity, Global, Pixels, Point,
+    RenderImage, Styled as _, Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, point, px, size,
 };
 use gpui_component::Root;
 use kap_capture::WindowInfo;
 use kap_core::Rect;
 use overlay::Overlay;
-use std::{sync::Arc, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{
+    cmp::Reverse,
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 /// State shared by the overlays of all displays.
 struct Session {
     /// The display with the selection and the action bar.
     active: u64,
-    picking: Option<Picking>,
-}
-
-/// Choosing a window instead of an area.
-#[derive(Default)]
-struct Picking {
-    /// Front to back; `None` while they are being listed.
-    windows: Option<Vec<WindowInfo>>,
-    hovered: Option<u64>,
-    problem: Option<String>,
 }
 
 #[derive(Clone)]
@@ -112,7 +111,7 @@ fn open_with(overlays: bool, cx: &mut App) {
         focus(window, cx);
         return;
     }
-    crate::commands::refresh(cx);
+    commands::refresh(cx);
     let subscriptions = vec![
         cx.observe(&Recorder::global(cx), |_, cx| follow_recorder(cx)),
         cx.on_window_closed(|cx, id| {
@@ -132,7 +131,6 @@ fn open_with(overlays: bool, cx: &mut App) {
     ];
     let session = cx.new(|cx| Session {
         active: if overlays { first_display(cx) } else { 0 },
-        picking: None,
     });
     cx.set_global(Cropper(Some(Open {
         overlays: Vec::new(),
@@ -383,12 +381,10 @@ fn activate(display_id: u64, cx: &mut App) {
 fn may_follow_pointer(cx: &App) -> bool {
     current(cx).is_some_and(|open| {
         let session = open.session.read(cx);
-        session.picking.is_none()
-            && open
-                .overlays
-                .iter()
-                .filter(|overlay| overlay.display_id == session.active)
-                .all(|overlay| overlay.view.read(cx).is_untouched())
+        open.overlays
+            .iter()
+            .filter(|overlay| overlay.display_id == session.active)
+            .all(|overlay| overlay.view.read(cx).is_untouched())
     })
 }
 
@@ -430,38 +426,111 @@ fn follow_recorder(cx: &mut App) {
     .detach();
 }
 
-/// Lists windows and lets the user point at one.
-fn start_picking(cx: &mut App) {
-    let Some(open) = current(cx) else { return };
-    let session = open.session.clone();
-    session.update(cx, |session, cx| {
-        session.picking = Some(Picking::default());
-        cx.notify();
+/// How often and when an app was chosen, as `appUsage` in the settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Usage {
+    count: u64,
+    /// Milliseconds since 1970.
+    last_used: u64,
+}
+
+const USAGE_KEY: &str = "appUsage";
+
+fn usage(cx: &App) -> HashMap<String, Usage> {
+    let saved = state::settings(cx).extra.get(USAGE_KEY);
+    saved
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default()
+}
+
+fn remember_app(name: &str, cx: &mut App) {
+    let mut usage = usage(cx);
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let app = usage.entry(name.into()).or_default();
+    app.count += 1;
+    app.last_used = now.map_or(0, |now| now.as_millis() as u64);
+    match serde_json::to_value(usage) {
+        Ok(value) => state::update_settings(cx, |settings| {
+            settings.extra.insert(USAGE_KEY.into(), value);
+        }),
+        Err(error) => log::error!("Could not remember the app: {error}"),
+    }
+}
+
+/// One window for each app: the app used last, then the others by how often they were used. The
+/// window is the frontmost one that has a title.
+fn app_windows(windows: Vec<WindowInfo>, usage: &HashMap<String, Usage>) -> Vec<WindowInfo> {
+    let mut apps: Vec<WindowInfo> = Vec::new();
+    for window in windows {
+        match apps.iter_mut().find(|app| app.app_name == window.app_name) {
+            None => apps.push(window),
+            Some(app) if app.title.is_empty() && !window.title.is_empty() => *app = window,
+            Some(_) => {}
+        }
+    }
+    let used = |app: &WindowInfo| usage.get(&app.app_name).copied().unwrap_or_default();
+    let last = apps.iter().map(|app| used(app).last_used).max();
+    apps.sort_by_key(|app| {
+        let usage = used(app);
+        let is_last = usage.last_used > 0 && Some(usage.last_used) == last;
+        (!is_last, Reverse(usage.count))
     });
+    apps
+}
+
+/// Opens the menu of apps, whose windows can be selected.
+fn choose_app(selected: Option<String>, position: Point<Pixels>, window: &Window, cx: &mut App) {
+    let handle = window.window_handle();
     let listed = cx.background_spawn(async { kap_capture::windows() });
-    let session = session.downgrade();
     cx.spawn(async move |cx| {
         let listed = listed.await;
-        let _ = session.update(cx, |session, cx| {
-            let Some(picking) = &mut session.picking else {
-                return;
-            };
-            match listed {
-                Ok(windows) => picking.windows = Some(windows),
+        let _ = handle.update(cx, |_, window, cx| {
+            let windows = match listed {
+                Ok(windows) => windows,
                 Err(error) => {
-                    log::error!("Could not list windows: {error}");
-                    picking.windows = Some(Vec::new());
-                    picking.problem = Some(error.to_string());
+                    close(cx);
+                    dialog::error("Could not list windows.", error.to_string(), cx);
+                    return;
                 }
-            }
-            cx.notify();
+            };
+            let entries = app_windows(windows, &usage(cx))
+                .into_iter()
+                .map(|window| {
+                    let name = window.app_name.clone();
+                    let is_selected = selected.as_ref() == Some(&name);
+                    Entry::app(&name, is_selected, Command::SelectWindow(window))
+                })
+                .collect();
+            commands::show_menu(entries, None, position, window, cx);
         });
     })
     .detach();
 }
 
+/// Applies an aspect ratio to the selection.
+pub fn set_ratio(width: u32, height: u32, cx: &mut App) {
+    let Some(open) = current(cx) else { return };
+    let active = open.session.read(cx).active;
+    let overlays = open.overlays.iter();
+    let Some(overlay) = overlays
+        .into_iter()
+        .find(|overlay| overlay.display_id == active)
+        .cloned()
+    else {
+        return;
+    };
+    cx.defer(move |cx| {
+        let _ = overlay.window.update(cx, |_, window, cx| {
+            overlay.view.update(cx, |view, cx| {
+                view.set_ratio(Ratio(width, height), window, cx);
+            });
+        });
+    });
+}
+
 /// Selects a window's area on the display that shows most of it and brings its app to the front.
-fn pick(window: &WindowInfo, cx: &mut App) {
+pub fn select_window(window: &WindowInfo, cx: &mut App) {
     let Some(open) = current(cx) else { return };
     let Some(index) = best_overlap(
         window.bounds,
@@ -475,16 +544,16 @@ fn pick(window: &WindowInfo, cx: &mut App) {
     };
     let session = open.session.clone();
     session.update(cx, |session, cx| {
-        session.picking = None;
         session.active = overlay.display_id;
         cx.notify();
     });
     let app = window.app_name.clone();
+    remember_app(&app, cx);
     cx.spawn(async move |cx| {
         let _ = overlay.window.update(cx, |_, window, cx| {
             overlay
                 .view
-                .update(cx, |view, cx| view.select(area, window, cx));
+                .update(cx, |view, cx| view.select(app.clone(), area, window, cx));
         });
         native::activate_app(&app);
         // The other app takes the keyboard while it comes to the front.

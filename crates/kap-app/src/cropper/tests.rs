@@ -163,3 +163,33 @@ fn draws_only_when_something_changes(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(closed.upgrade().is_none(), "nothing keeps a closed overlay");
 }
+
+#[test]
+fn lists_each_app_once_with_the_last_used_first() {
+    let window = |id, app: &str, title: &str| WindowInfo {
+        id,
+        app_name: app.into(),
+        title: title.into(),
+        bounds: Rect::default(),
+    };
+    let windows = vec![
+        window(1, "Mail", ""),
+        window(2, "Notes", "a"),
+        window(3, "Mail", "Inbox"),
+        window(4, "Finder", "b"),
+        window(5, "Mail", "Draft"),
+        window(6, "Music", ""),
+    ];
+    let used = |count, last_used| Usage { count, last_used };
+    let usage = HashMap::from([
+        ("Finder".into(), used(5, 1)),
+        ("Music".into(), used(1, 9)),
+        ("Mail".into(), used(2, 3)),
+    ]);
+    let ids = |usage: &HashMap<_, _>| {
+        let apps = app_windows(windows.clone(), usage);
+        apps.iter().map(|window| window.id).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&HashMap::new()), [3, 2, 4, 6]);
+    assert_eq!(ids(&usage), [6, 4, 3, 2]);
+}

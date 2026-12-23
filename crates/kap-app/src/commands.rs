@@ -3,32 +3,29 @@ use crate::{
     cropper, dialog, editor, exports, links, preferences,
     recorder::{self, Phase, Recorder},
     services::{self, RecordService},
-    state::{self, AppState},
+    state,
 };
-use gpui::{App, AppContext as _, Entity, Global, PathPromptOptions};
+use gpui::{App, AppContext as _, Entity, Global, PathPromptOptions, Pixels, Point, Window};
 use gpui_component::native_menu::NativeMenu;
-use kap_capture::AudioInput;
-use kap_core::{history::PastRecording, settings::Settings};
-use std::{path::PathBuf, time::Duration};
-
-const MAX_RECORDINGS: usize = 10;
+use kap_capture::{AudioInput, WindowInfo};
+use kap_core::settings::Settings;
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     NewRecording,
     OpenVideo,
-    OpenRecording {
-        file: PathBuf,
-        name: String,
-    },
+    ShowAbout,
     ShowExports,
+    SendFeedback,
     ShowPreferences,
     /// `None` is the system default microphone.
     UseMicrophone(Option<String>),
     NoMicrophone,
-    ToggleCursor,
-    ToggleClicks,
-    Toggle60Fps,
+    /// Crops to a window and brings its app to the front.
+    SelectWindow(WindowInfo),
+    /// The aspect ratio of the area to record.
+    SetRatio(u32, u32),
     /// Turns a plugin's recording service on or off.
     ToggleService(RecordService),
     Stop,
@@ -45,6 +42,11 @@ pub enum Entry {
         label: String,
         command: Command,
         checked: Option<bool>,
+        enabled: bool,
+        /// The key that runs it together with Command, or Ctrl elsewhere.
+        key: Option<char>,
+        /// Shows the icon of the running app with this name, where the OS has one.
+        app: Option<String>,
     },
     Submenu {
         label: String,
@@ -59,15 +61,41 @@ impl Entry {
             label: label.into(),
             command,
             checked: None,
+            enabled: true,
+            key: None,
+            app: None,
         }
     }
 
-    fn check(label: impl Into<String>, checked: bool, command: Command) -> Self {
-        Self::Item {
-            label: label.into(),
-            command,
-            checked: Some(checked),
+    fn with_key(mut self, shortcut: char) -> Self {
+        if let Self::Item { key, .. } = &mut self {
+            *key = Some(shortcut);
         }
+        self
+    }
+
+    fn enabled_if(mut self, condition: bool) -> Self {
+        if let Self::Item { enabled, .. } = &mut self {
+            *enabled = condition;
+        }
+        self
+    }
+
+    /// A choice that shows the icon of the app it is named after.
+    pub fn app(name: &str, checked: bool, command: Command) -> Self {
+        let mut entry = Self::check(name, checked, command);
+        if let Self::Item { app, .. } = &mut entry {
+            *app = Some(name.into());
+        }
+        entry
+    }
+
+    pub fn check(label: impl Into<String>, checked: bool, command: Command) -> Self {
+        let mut entry = Self::item(label, command);
+        if let Self::Item { checked: state, .. } = &mut entry {
+            *state = Some(checked);
+        }
+        entry
     }
 
     fn submenu(label: &str, entries: Vec<Entry>) -> Self {
@@ -125,10 +153,11 @@ pub fn run(command: Command, cx: &mut App) {
     match command {
         Command::NewRecording => cropper::open(cx),
         Command::OpenVideo => open_video(cx),
-        Command::OpenRecording { file, name } => {
+        Command::ShowAbout => {
             cropper::close(cx);
-            editor::open(file, Some(name), cx);
+            crate::app_menu::show_about(cx);
         }
+        Command::SendFeedback => cx.open_url(&feedback_url()),
         Command::ShowExports => {
             cropper::close(cx);
             exports::open(cx);
@@ -144,15 +173,8 @@ pub fn run(command: Command, cx: &mut App) {
         Command::NoMicrophone => {
             state::update_settings(cx, |settings| settings.record_audio = false);
         }
-        Command::ToggleCursor => {
-            state::update_settings(cx, |settings| settings.show_cursor ^= true);
-        }
-        Command::ToggleClicks => {
-            state::update_settings(cx, |settings| settings.highlight_clicks ^= true);
-        }
-        Command::Toggle60Fps => {
-            state::update_settings(cx, |settings| settings.record60fps ^= true);
-        }
+        Command::SelectWindow(window) => cropper::select_window(&window, cx),
+        Command::SetRatio(width, height) => cropper::set_ratio(width, height, cx),
         Command::ToggleService(service) => services::toggle(service, cx),
         Command::Stop => recorder::stop(cx),
         Command::Pause => recorder::pause(cx),
@@ -212,47 +234,58 @@ pub fn tray_menu(cx: &App) -> Vec<Entry> {
             kap_capture::capabilities().pause,
         );
     }
-    let mut menu = vec![Entry::item("New Recording", Command::NewRecording)];
-    menu.extend(library(&history(cx)));
-    menu.push(Entry::Separator);
-    menu.extend(services_menu(cx));
-    menu.push(Entry::submenu("Microphone", microphone_menu(cx)));
-    menu.push(Entry::item("Preferences…", Command::ShowPreferences));
-    menu.push(Entry::Separator);
-    menu.push(Entry::item("Quit Kap", Command::Quit));
-    menu
-}
-
-/// Menu of the cropper's settings button.
-pub fn cropper_menu(cx: &App) -> Vec<Entry> {
-    let settings = state::settings(cx);
-    let mut menu = vec![Entry::check(
-        "Show Cursor",
-        settings.show_cursor,
-        Command::ToggleCursor,
-    )];
-    if kap_capture::capabilities().highlight_clicks {
-        menu.push(Entry::check(
-            "Highlight Clicks",
-            settings.highlight_clicks,
-            Command::ToggleClicks,
-        ));
+    let mut menu = settings_menu(cx);
+    // Some desktops open the menu on every click, so it has to start recordings too.
+    if !cfg!(target_os = "macos") {
+        menu.insert(0, Entry::item("New Recording", Command::NewRecording));
+        menu.insert(1, Entry::Separator);
     }
-    menu.push(Entry::check(
-        "Record at 60 FPS",
-        settings.record60fps,
-        Command::Toggle60Fps,
-    ));
-    menu.extend(services_menu(cx));
-    menu.push(Entry::Separator);
-    menu.extend(library(&history(cx)));
-    menu.push(Entry::Separator);
-    menu.push(Entry::item("Preferences…", Command::ShowPreferences));
-    menu.push(Entry::item("Quit Kap", Command::Quit));
     menu
 }
 
-pub fn microphone_menu(cx: &App) -> Vec<Entry> {
+/// The menu of the tray icon and of the action bar's last button, as in Kap 3.
+pub fn settings_menu(cx: &App) -> Vec<Entry> {
+    let mut menu = vec![
+        Entry::item("About Kap", Command::ShowAbout),
+        Entry::Separator,
+        Entry::item("Preferences…", Command::ShowPreferences).with_key(','),
+        Entry::Separator,
+    ];
+    menu.extend(services_menu(cx));
+    menu.extend([
+        Entry::submenu("Microphone", microphone_menu(cx)),
+        Entry::Separator,
+        Entry::item("Open Video…", Command::OpenVideo).with_key('o'),
+        Entry::item("Export History", Command::ShowExports).enabled_if(exports::has_any(cx)),
+        Entry::Separator,
+        Entry::item("Send Feedback…", Command::SendFeedback),
+        Entry::Separator,
+        quit(),
+    ]);
+    menu
+}
+
+fn quit() -> Entry {
+    Entry::item("Quit Kap", Command::Quit).with_key('q')
+}
+
+/// A new issue with the template of Kap 3.
+fn feedback_url() -> String {
+    let body = format!(
+        "<!--\nThank you for helping us test Kap. Your feedback helps us make Kap better for \
+         everyone!\n\nBefore you continue; please make sure you've searched our existing issues to \
+         avoid duplicates.\n-->\n\n**System:**         {} ({})\n**Kap version:**    {}\n\n\
+         #### Steps to reproduce\n\n#### Current behavior\n\n#### Expected behavior\n\n\
+         #### Workaround\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION"),
+    );
+    let issue = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new");
+    url::Url::parse_with_params(issue, [("body", body)]).map_or_else(|_| issue.into(), Into::into)
+}
+
+fn microphone_menu(cx: &App) -> Vec<Entry> {
     microphone_entries(state::settings(cx), microphones(cx).read(cx))
 }
 
@@ -274,34 +307,6 @@ fn service_entries(services: &[RecordService], enabled: &[String]) -> Option<Ent
         })
         .collect();
     (!entries.is_empty()).then(|| Entry::submenu("Plugins", entries))
-}
-
-fn history(cx: &App) -> Vec<PastRecording> {
-    AppState::global(cx).history.read(cx).recent(MAX_RECORDINGS)
-}
-
-fn library(recordings: &[PastRecording]) -> Vec<Entry> {
-    let recent: Vec<_> = recordings
-        .iter()
-        .map(|recording| {
-            Entry::item(
-                &recording.name,
-                Command::OpenRecording {
-                    file: recording.file.clone(),
-                    name: recording.name.clone(),
-                },
-            )
-        })
-        .collect();
-    vec![
-        Entry::item("Open Video…", Command::OpenVideo),
-        if recent.is_empty() {
-            Entry::Status("No Recordings".into())
-        } else {
-            Entry::submenu("Recordings", recent)
-        },
-        Entry::item("Exports", Command::ShowExports),
-    ]
 }
 
 fn microphone_entries(settings: &Settings, inputs: &[AudioInput]) -> Vec<Entry> {
@@ -332,26 +337,23 @@ fn microphone_entries(settings: &Settings, inputs: &[AudioInput]) -> Vec<Entry> 
 }
 
 fn recording_menu(phase: Phase, elapsed: Duration, can_pause: bool) -> Vec<Entry> {
-    let time = format_time(elapsed);
     let mut menu = vec![
         Entry::Status(match phase {
-            Phase::Paused => format!("{time} (paused)"),
             Phase::Starting => "Starting…".into(),
             Phase::Stopping => "Finishing…".into(),
-            _ => time,
+            _ => format_time(elapsed),
         }),
         Entry::Separator,
     ];
-    if phase != Phase::Stopping {
-        menu.push(Entry::item("Stop", Command::Stop));
-    }
     match phase {
         Phase::Recording if can_pause => menu.push(Entry::item("Pause", Command::Pause)),
         Phase::Paused => menu.push(Entry::item("Resume", Command::Resume)),
         _ => {}
     }
-    menu.push(Entry::Separator);
-    menu.push(Entry::item("Quit Kap", Command::Quit));
+    if phase != Phase::Stopping {
+        menu.extend([Entry::item("Stop", Command::Stop), Entry::Separator]);
+    }
+    menu.push(quit());
     menu
 }
 
@@ -359,14 +361,38 @@ pub fn format_time(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
     } else {
-        format!("{minutes:02}:{seconds:02}")
+        format!("{minutes}:{seconds:02}")
     }
 }
 
-/// The entries as a menu that opens inside a window.
-pub fn native_menu(entries: Vec<Entry>) -> NativeMenu {
+/// Opens the entries as a menu at a point of the window. `selected` is the entry to put there
+/// instead of the menu's top, which only macOS can do.
+pub fn show_menu(
+    entries: Vec<Entry>,
+    selected: Option<usize>,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    #[cfg(target_os = "macos")]
+    if let Some(native) = crate::native::NativeWindow::of(window) {
+        let at = (position.x.as_f32().into(), position.y.as_f32().into());
+        // Runs AppKit's own event loop, during which GPUI must stay usable.
+        cx.spawn(async move |cx| {
+            if let Some(command) = native.show_menu(&entries, selected, at) {
+                cx.update(|cx| run(command, cx));
+            }
+        })
+        .detach();
+        return;
+    }
+    let _ = selected;
+    native_menu(entries).show(position, window, cx);
+}
+
+fn native_menu(entries: Vec<Entry>) -> NativeMenu {
     entries
         .into_iter()
         .fold(NativeMenu::new(), |menu, entry| match entry {
@@ -375,8 +401,14 @@ pub fn native_menu(entries: Vec<Entry>) -> NativeMenu {
                 label,
                 command,
                 checked: Some(checked),
+                ..
             } => menu.menu_with_check(label, checked, Box::new(Run(command))),
-            Entry::Item { label, command, .. } => menu.menu(label, Box::new(Run(command))),
+            Entry::Item {
+                label,
+                command,
+                enabled,
+                ..
+            } => menu.menu_with_disabled(label, !enabled, Box::new(Run(command))),
             Entry::Submenu { label, entries } => menu.submenu(label, native_menu(entries)),
             Entry::Separator => menu.separator(),
         })
@@ -400,12 +432,12 @@ mod tests {
         let menu = |phase| recording_menu(phase, Duration::from_secs(65), true);
         assert_eq!(
             commands(&menu(Phase::Recording)),
-            [&Command::Stop, &Command::Pause, &Command::Quit]
+            [&Command::Pause, &Command::Stop, &Command::Quit]
         );
-        assert_eq!(menu(Phase::Recording)[0], Entry::Status("01:05".into()));
+        assert_eq!(menu(Phase::Recording)[0], Entry::Status("1:05".into()));
         assert_eq!(
             commands(&menu(Phase::Paused)),
-            [&Command::Stop, &Command::Resume, &Command::Quit]
+            [&Command::Resume, &Command::Stop, &Command::Quit]
         );
         assert_eq!(commands(&menu(Phase::Stopping)), [&Command::Quit]);
         assert!(
@@ -471,7 +503,7 @@ mod tests {
 
     #[test]
     fn formats_time() {
-        assert_eq!(format_time(Duration::from_millis(59_900)), "00:59");
-        assert_eq!(format_time(Duration::from_secs(3725)), "1:02:05");
+        assert_eq!(format_time(Duration::from_millis(59_900)), "0:59");
+        assert_eq!(format_time(Duration::from_secs(3725)), "01:02:05");
     }
 }

@@ -1,21 +1,17 @@
 //! The view covering one display.
 use super::{
     Session, action_bar, activate, close, display_bounds,
-    geometry::{
-        Area, Handle, Hit, Pos, Ratio, Released, Selection, contains, on_pixels, pos, slide,
-        to_local,
-    },
-    may_follow_pointer, pick,
+    geometry::{Area, Handle, Hit, Pos, Ratio, Released, Selection, on_pixels, pos, slide},
+    may_follow_pointer,
 };
 use crate::{
-    commands,
     recorder::{self, Phase, Recorder, Target},
     state,
 };
 use gpui::{
     Context, CursorStyle, Div, Entity, FocusHandle, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, SharedString,
-    Subscription, Window, black, canvas, div, img, prelude::*, px, rgb, rgba, white,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Subscription, Window,
+    black, canvas, div, img, prelude::*, px, rgb, white,
 };
 use gpui_component::input::{InputEvent, InputState};
 use kap_core::Rect;
@@ -37,17 +33,13 @@ struct Saved {
 
 const SETTINGS_KEY: &str = "cropper";
 
-/// Chooses an aspect ratio from the action bar's menu.
-#[derive(Clone, Debug, PartialEq, gpui::Action)]
-#[action(namespace = kap, no_json)]
-pub struct SetRatio(pub u32, pub u32);
-
 pub struct Overlay {
     display_id: u64,
     /// A picture of the screen, where the overlay can't be transparent.
     backdrop: Option<Arc<RenderImage>>,
-    pub session: Entity<Session>,
     pub selection: Selection,
+    /// The app whose window is selected.
+    pub selected_app: Option<String>,
     /// Top left of the action bar.
     pub bar: Pos,
     /// Where the bar was grabbed, relative to its corner.
@@ -149,6 +141,7 @@ impl Overlay {
                     let active = session.read(cx).active == this.display_id;
                     if this.active && !active {
                         this.selection.clear();
+                        this.selected_app = None;
                         this.show_size(window, cx);
                     }
                     this.active = active;
@@ -172,8 +165,8 @@ impl Overlay {
             ],
             width,
             height,
-            session,
             selection,
+            selected_app: None,
         };
         this.show_size(window, cx);
         this
@@ -213,6 +206,7 @@ impl Overlay {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Selection),
     ) {
+        self.selected_app = None;
         change(&mut self.selection);
         self.show_size(window, cx);
         // Full screen is a mode; the area to return to stays remembered.
@@ -222,12 +216,13 @@ impl Overlay {
         cx.notify();
     }
 
-    pub fn select(&mut self, area: Rect, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn select(&mut self, app: String, area: Rect, window: &mut Window, cx: &mut Context<Self>) {
         self.edit(window, cx, |selection| {
             // A window rarely matches the locked ratio.
             selection.locked = false;
             selection.set(area);
         });
+        self.selected_app = Some(app);
     }
 
     /// Updates the size fields, except the one being typed in.
@@ -314,36 +309,15 @@ impl Overlay {
         );
     }
 
-    fn is_picking(&self, cx: &Context<Self>) -> bool {
-        self.session.read(cx).picking.is_some()
-    }
-
-    fn stop_picking(&self, cx: &mut Context<Self>) {
-        self.session.update(cx, |session, cx| {
-            session.picking = None;
-            cx.notify();
-        });
-    }
-
     fn pressed(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.pointer = at(event.position);
         self.focus.focus(window, cx);
-        if self.is_picking(cx) {
-            let picking = self.session.read(cx).picking.as_ref();
-            let window = picking.and_then(|picking| {
-                let windows = picking.windows.as_ref()?;
-                windows.iter().find(|w| Some(w.id) == picking.hovered)
-            });
-            if let Some(window) = window.cloned() {
-                pick(&window, cx);
-            }
-            return;
-        }
         if event.click_count == 2 && self.selection.hit(self.pointer) == Hit::Inside {
             self.selection.release();
             return self.record(cx);
         }
         activate(self.display_id, cx);
+        self.selected_app = None;
         self.selection.press(self.pointer);
         cx.notify();
     }
@@ -362,29 +336,11 @@ impl Overlay {
             self.show_size(window, cx);
             return cx.notify();
         }
-        if self.is_picking(cx) {
-            let display = display_bounds(self.display_id, cx);
-            let global = pos(self.pointer.x + display.x, self.pointer.y + display.y);
-            return self.session.update(cx, |session, cx| {
-                let Some(picking) = &mut session.picking else {
-                    return;
-                };
-                let windows = picking.windows.iter().flatten();
-                let hovered = windows
-                    .into_iter()
-                    .find(|window| contains(window.bounds, global))
-                    .map(|window| window.id);
-                if picking.hovered != hovered {
-                    picking.hovered = hovered;
-                    cx.notify();
-                }
-            });
-        }
         if !self.active && may_follow_pointer(cx) {
             activate(self.display_id, cx);
         }
         // The cursor depends on what is below it.
-        if self.cursor(cx) != self.shown_cursor {
+        if self.cursor() != self.shown_cursor {
             cx.notify();
         }
     }
@@ -408,7 +364,6 @@ impl Overlay {
         };
         let typing = !self.focus.is_focused(window);
         match event.keystroke.key.as_str() {
-            "escape" if self.is_picking(cx) => self.stop_picking(cx),
             "escape" => close(cx),
             // These belong to the size field while it has the focus.
             _ if typing => return,
@@ -422,12 +377,9 @@ impl Overlay {
         cx.stop_propagation();
     }
 
-    fn cursor(&self, cx: &Context<Self>) -> CursorStyle {
+    fn cursor(&self) -> CursorStyle {
         if self.bar_grab.is_some() {
             return CursorStyle::ClosedHand;
-        }
-        if self.is_picking(cx) {
-            return CursorStyle::PointingHand;
         }
         if self.selection.is_fullscreen() {
             return CursorStyle::Arrow;
@@ -438,7 +390,7 @@ impl Overlay {
         match self.selection.hit(self.pointer) {
             _ if !self.active => CursorStyle::Crosshair,
             Hit::Handle(handle) => handle_cursor(handle),
-            Hit::Inside if !self.selection.is_resizing() => CursorStyle::OpenHand,
+            Hit::Inside if !self.selection.is_resizing() => CursorStyle::Arrow,
             _ => CursorStyle::Crosshair,
         }
     }
@@ -483,10 +435,10 @@ impl Overlay {
                     ..rect
                 });
                 place(Rect {
-                    x: center.x - 5.,
-                    y: center.y - 5.,
-                    width: 10.,
-                    height: 10.,
+                    x: center.x - 4.,
+                    y: center.y - 4.,
+                    width: 8.,
+                    height: 8.,
                 })
                 .rounded_full()
                 .bg(white())
@@ -504,51 +456,44 @@ impl Overlay {
     /// The size next to the pointer, on whichever side has room.
     fn size_tag(&self) -> Option<Div> {
         let rect = self.selection.rect?;
-        const TAG: Area = Area {
-            width: 92.,
-            height: 24.,
-        };
         let screen = self.selection.screen;
-        let beside = |pointer: f64, size: f64, limit: f64| {
-            if pointer + 14. + size > limit {
-                (pointer - 14. - size).max(0.)
-            } else {
-                pointer + 14.
-            }
+        let text = || {
+            div()
+                .flex()
+                .flex_col()
+                .child(rect.width.to_string())
+                .child(rect.height.to_string())
         };
-        Some(
-            place(Rect {
-                x: beside(self.pointer.x, TAG.width, screen.width),
-                y: beside(self.pointer.y, TAG.height, screen.height),
-                width: TAG.width,
-                height: TAG.height,
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(5.))
-            .bg(rgba(0x000000cc))
-            .text_color(white())
-            .text_size(px(12.))
-            .child(SharedString::from(format!(
-                "{} × {}",
-                rect.width, rect.height
-            ))),
-        )
-    }
-
-    fn picked_window(&self, cx: &Context<Self>) -> Option<Div> {
-        let picking = self.session.read(cx).picking.as_ref()?;
-        let windows = picking.windows.as_ref()?;
-        let window = windows.iter().find(|w| Some(w.id) == picking.hovered)?;
-        let area = to_local(window.bounds, display_bounds(self.display_id, cx))?;
-        Some(
-            place(area)
-                .bg(rgba(0x0a84ff40))
-                .border_2()
-                .border_color(rgb(0x0a84ff))
-                .rounded(px(8.)),
-        )
+        let tag = div()
+            .absolute()
+            .p(px(10.))
+            .text_size(px(6.))
+            .line_height(px(7.))
+            .child(
+                div()
+                    .relative()
+                    .text_color(black())
+                    // The shadow that keeps the text readable on dark windows.
+                    .child(
+                        text()
+                            .absolute()
+                            .left(px(1.))
+                            .top(px(1.))
+                            .text_color(white()),
+                    )
+                    .child(text()),
+            );
+        let (x, y) = (self.pointer.x, self.pointer.y);
+        let tag = if screen.width - x < 40. {
+            tag.right(length(screen.width - x))
+        } else {
+            tag.left(length(x))
+        };
+        Some(if screen.height - y < 35. {
+            tag.bottom(length(screen.height - y))
+        } else {
+            tag.top(length(y))
+        })
     }
 
     pub fn set_ratio(&mut self, ratio: Ratio, window: &mut Window, cx: &mut Context<Self>) {
@@ -580,16 +525,12 @@ impl Render for Overlay {
                 .children(self.active.then(|| self.outline(false, scale)).flatten())
                 .into_any_element();
         }
-        let picking = self.is_picking(cx);
         let busy = self.selection.is_dragging();
         let view = cx.entity();
-        self.shown_cursor = self.cursor(cx);
+        self.shown_cursor = self.cursor();
         base.id("overlay")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::key_pressed))
-            .on_action(cx.listener(|this, &SetRatio(width, height), window, cx| {
-                this.set_ratio(Ratio(width, height), window, cx);
-            }))
             .cursor(self.shown_cursor)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::pressed))
             // Unlike element listeners these also fire while dragging past the edge.
@@ -619,11 +560,10 @@ impl Render for Overlay {
                     .clone()
                     .map(|picture| img(picture).absolute().size_full()),
             )
-            .children(self.dims(if picking { 0.3 } else { 0.5 }, scale))
-            .when(self.active && !picking, |this| {
+            .children(self.dims(0.5, scale))
+            .when(self.active, |this| {
                 this.children(self.outline(!self.selection.is_moving(), scale))
             })
-            .children(self.picked_window(cx))
             .when(self.selection.is_resizing(), |this| {
                 this.children(self.size_tag())
             })
@@ -632,14 +572,4 @@ impl Render for Overlay {
             })
             .into_any_element()
     }
-}
-
-/// Opens a menu of [`commands::Entry`] below a control.
-pub fn show_menu(
-    entries: Vec<commands::Entry>,
-    position: Point<Pixels>,
-    window: &mut Window,
-    cx: &mut gpui::App,
-) {
-    commands::native_menu(entries).show(position, window, cx);
 }

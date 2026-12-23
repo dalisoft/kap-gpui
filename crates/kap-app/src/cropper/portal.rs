@@ -1,13 +1,13 @@
 //! Shown where apps can't draw over a chosen part of the screen, which is the case on Wayland.
 //! The desktop asks what to share once recording starts.
 use super::{
-    action_bar::{microphone_button, settings_button},
+    action_bar::more_button,
     close, current_mut,
-    widgets::{Palette, record_button},
+    widgets::{ICON_SIZE, Palette, record_button},
 };
 use crate::{
     recorder::{self, Target},
-    state::{self, AppState},
+    state::AppState,
 };
 use gpui::{
     App, Bounds, Context, FocusHandle, KeyDownEvent, Render, Subscription, Task, TitlebarOptions,
@@ -67,7 +67,7 @@ fn record(cx: &mut App) {
 }
 
 impl Render for Portal {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(window);
         div()
             .track_focus(&self.focus)
@@ -92,9 +92,10 @@ impl Render for Portal {
                     .flex()
                     .items_center()
                     .gap(px(24.))
-                    .child(microphone_button(state::settings(cx).record_audio, palette))
+                    // Keeps the record button in the middle.
+                    .child(div().size(px(ICON_SIZE)))
                     .child(record_button(true, |_, _, cx| record(cx)))
-                    .child(settings_button(palette)),
+                    .child(more_button(palette)),
             )
             .child(
                 div()

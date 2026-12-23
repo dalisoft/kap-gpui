@@ -1,5 +1,7 @@
 //! Window behaviour GPUI has no API for. Call these outside of GPUI updates: the OS may answer
 //! with events that GPUI handles right away.
+#[cfg(target_os = "macos")]
+use crate::commands::{Command, Entry};
 use kap_core::Rect;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -35,7 +37,27 @@ impl NativeWindow {
     pub fn ignore_mouse(&self) -> bool {
         self.0.ignore_mouse()
     }
+
+    /// Opens a menu and returns the chosen command once it is closed. `selected` is the entry to
+    /// put at the point instead of the menu's top.
+    #[cfg(target_os = "macos")]
+    pub fn show_menu(
+        &self,
+        entries: &[Entry],
+        selected: Option<usize>,
+        at: (f64, f64),
+    ) -> Option<Command> {
+        self.0.show_menu(entries, selected, at)
+    }
 }
+
+/// The standard panel with the app's icon and version.
+#[cfg(target_os = "macos")]
+pub use imp::show_about_panel;
+
+/// Whether the Option key is down, for clicks that don't report it.
+#[cfg(target_os = "macos")]
+pub use imp::option_pressed;
 
 /// Brings another app's windows to the front.
 pub fn activate_app(name: &str) {
@@ -79,14 +101,22 @@ pub fn close_key_window() {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::RawWindowHandle;
-    use objc2::{MainThreadMarker, rc::Retained};
-    use objc2_app_kit::{
-        NSApplication, NSApplicationActivationOptions, NSEvent, NSScreen, NSScreenSaverWindowLevel,
-        NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
-        NSWindowSharingType, NSWindowStyleMask, NSWorkspace,
+    use super::{Command, Entry, RawWindowHandle};
+    use objc2::{
+        DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
+        runtime::AnyObject, sel,
     };
-    use objc2_foundation::{NSNumber, NSPointInRect, ns_string};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationOptions, NSControlStateValueOn, NSEvent,
+        NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSRunningApplication, NSScreen,
+        NSScreenSaverWindowLevel, NSView, NSWindow, NSWindowAnimationBehavior,
+        NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask, NSWorkspace,
+    };
+    use objc2_foundation::{
+        NSCopying as _, NSDictionary, NSNumber, NSObject, NSPoint, NSPointInRect, NSSize, NSString,
+        ns_string,
+    };
+    use std::cell::Cell;
 
     pub struct Window(Retained<NSWindow>);
 
@@ -154,16 +184,144 @@ mod imp {
             self.0.setIgnoresMouseEvents(true);
             true
         }
+
+        pub fn show_menu(
+            &self,
+            entries: &[Entry],
+            selected: Option<usize>,
+            (x, y): (f64, f64),
+        ) -> Option<Command> {
+            let main_thread = MainThreadMarker::new()?;
+            let view = self.0.contentView()?;
+            let target = MenuTarget::new(main_thread);
+            let mut commands = Vec::new();
+            let menu = build_menu(entries, &target, &mut commands, main_thread);
+            let item = selected.and_then(|index| menu.itemAtIndex(index as isize));
+            // AppKit measures from the bottom.
+            let at = NSPoint::new(x, view.bounds().size.height - y);
+            menu.popUpMenuPositioningItem_atLocation_inView(item.as_deref(), at, Some(&view));
+            let chosen = target.ivars().get()?;
+            commands.get(chosen).cloned()
+        }
+    }
+
+    define_class!(
+        /// Remembers which item was chosen, as an index into the menu's commands.
+        // SAFETY: NSObject has no subclassing requirements, and there is no `Drop`.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "KapMenuTarget"]
+        #[ivars = Cell<Option<usize>>]
+        struct MenuTarget;
+
+        impl MenuTarget {
+            #[unsafe(method(choose:))]
+            fn choose(&self, item: &NSMenuItem) {
+                self.ivars().set(usize::try_from(item.tag()).ok());
+            }
+        }
+    );
+
+    impl MenuTarget {
+        fn new(main_thread: MainThreadMarker) -> Retained<Self> {
+            let this = main_thread.alloc().set_ivars(Cell::new(None));
+            // SAFETY: plain NSObject initialization.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    fn build_menu(
+        entries: &[Entry],
+        target: &MenuTarget,
+        commands: &mut Vec<Command>,
+        main_thread: MainThreadMarker,
+    ) -> Retained<NSMenu> {
+        let menu = NSMenu::new(main_thread);
+        menu.setAutoenablesItems(false);
+        for entry in entries {
+            let item = NSMenuItem::new(main_thread);
+            match entry {
+                Entry::Separator => {
+                    menu.addItem(&NSMenuItem::separatorItem(main_thread));
+                    continue;
+                }
+                Entry::Status(label) => {
+                    item.setTitle(&NSString::from_str(label));
+                    item.setEnabled(false);
+                }
+                Entry::Submenu { label, entries } => {
+                    item.setTitle(&NSString::from_str(label));
+                    let submenu = build_menu(entries, target, commands, main_thread);
+                    item.setSubmenu(Some(&submenu));
+                }
+                Entry::Item {
+                    label,
+                    command,
+                    checked,
+                    enabled,
+                    key,
+                    app,
+                } => {
+                    item.setTitle(&NSString::from_str(label));
+                    item.setEnabled(*enabled);
+                    if *checked == Some(true) {
+                        item.setState(NSControlStateValueOn);
+                    }
+                    if let Some(key) = key {
+                        // Together with Command, which is the default.
+                        item.setKeyEquivalent(&NSString::from_str(&key.to_string()));
+                    }
+                    if let Some(icon) = app.as_deref().and_then(app_icon) {
+                        item.setImage(Some(&icon));
+                    }
+                    item.setTag(commands.len() as isize);
+                    commands.push(command.clone());
+                    // SAFETY: the target outlives the menu and `choose:` takes the item.
+                    unsafe {
+                        item.setTarget(Some(target));
+                        item.setAction(Some(sel!(choose:)));
+                    }
+                }
+            }
+            menu.addItem(&item);
+        }
+        menu
+    }
+
+    fn running_app(name: &str) -> Option<Retained<NSRunningApplication>> {
+        let apps = NSWorkspace::sharedWorkspace().runningApplications();
+        apps.iter().find(|app| {
+            app.localizedName()
+                .is_some_and(|app| app.to_string() == name)
+        })
+    }
+
+    /// The app's icon in the size of menus.
+    fn app_icon(name: &str) -> Option<Retained<NSImage>> {
+        let icon = running_app(name)?.icon()?.copy();
+        icon.setSize(NSSize::new(16., 16.));
+        Some(icon)
+    }
+
+    pub fn show_about_panel() {
+        let Some(main_thread) = MainThreadMarker::new() else {
+            return;
+        };
+        let copyright = NSString::from_str("Copyright © Wulkano");
+        let key = ns_string!("Copyright");
+        let options = NSDictionary::from_slices(&[key], &[&*copyright as &AnyObject]);
+        let app = NSApplication::sharedApplication(main_thread);
+        // SAFETY: "Copyright" is a documented option and takes a string.
+        unsafe { app.orderFrontStandardAboutPanelWithOptions(&options) };
+    }
+
+    pub fn option_pressed() -> bool {
+        NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option)
     }
 
     pub fn activate_app(name: &str) {
-        for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
-            if app
-                .localizedName()
-                .is_some_and(|app| app.to_string() == name)
-            {
-                app.activateWithOptions(NSApplicationActivationOptions::empty());
-            }
+        if let Some(app) = running_app(name) {
+            app.activateWithOptions(NSApplicationActivationOptions::empty());
         }
     }
 
