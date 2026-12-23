@@ -359,6 +359,28 @@ fn x11_joins_segments_after_pausing() {
 
 #[test]
 #[ignore = "needs an X server"]
+fn x11_recordings_are_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+    for joined in [false, true] {
+        let mut recording = record(options(&dir));
+        let entries = std::fs::read_dir(dir.path()).unwrap();
+        let folder = entries.map(|entry| entry.unwrap().path()).find(|path| {
+            let name = path.file_name().unwrap();
+            name.to_str().unwrap().starts_with(".kap-recording-")
+        });
+        assert_eq!(mode(&folder.unwrap()), 0o700);
+        if joined {
+            recording.pause().unwrap();
+            recording.resume().unwrap();
+        }
+        assert_eq!(mode(&recording.stop().unwrap()), 0o600);
+    }
+}
+
+#[test]
+#[ignore = "needs an X server"]
 fn x11_reports_a_killed_recorder_once_and_cleans_up() {
     let dir = tempfile::tempdir().unwrap();
     let mut recording = record(options(&dir));

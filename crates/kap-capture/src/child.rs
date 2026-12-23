@@ -501,7 +501,11 @@ impl SegmentedRecording {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
-        let segments = tempfile::Builder::new()
+        let mut builder = tempfile::Builder::new();
+        // Folders like /var/tmp are open to every user of the computer; recordings are not.
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let segments = builder
             .prefix(".kap-recording-")
             .tempdir_in(parent)
             .map_err(|source| Error::File {
@@ -591,6 +595,11 @@ impl SegmentedRecording {
             run(&self.ffmpeg, &concat_args(&list, &joined))?;
             joined
         };
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &finished,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )?;
         std::fs::rename(finished, &self.output).map_err(|source| Error::File {
             path: self.output.clone(),
             source,
