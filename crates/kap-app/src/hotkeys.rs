@@ -1,21 +1,22 @@
 //! The global shortcut that opens the cropper, or stops the recording in progress.
+#[cfg(target_os = "linux")]
+use crate::hotkeys_x11::Grabber;
 use crate::{
     accelerator::Accelerator,
     cropper,
     recorder::{self, Phase},
     state::{self, AppState},
 };
-use anyhow::{Context as _, Result, anyhow};
-use global_hotkey::{
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-    hotkey::{HotKey, Modifiers},
-};
+use anyhow::{Result, anyhow};
+use async_channel::Sender;
 use gpui::App;
 
 struct Hotkeys {
-    manager: GlobalHotKeyManager,
-    /// The shortcut from the settings, and its registration when that worked.
-    current: (String, Option<HotKey>),
+    /// Created for the first shortcut, so that Kap without one has nothing listening.
+    grabber: Option<Grabber>,
+    presses: Sender<()>,
+    /// The shortcut from the settings.
+    current: String,
 }
 
 /// Registers shortcuts and re-registers them when settings change.
@@ -27,16 +28,7 @@ pub fn init(cx: &mut App) {
         );
         return;
     }
-    let manager = match GlobalHotKeyManager::new() {
-        Ok(manager) => manager,
-        Err(error) => return log::error!("Global shortcuts are unavailable: {error}"),
-    };
     let (sender, presses) = async_channel::unbounded();
-    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        if event.state == HotKeyState::Pressed {
-            let _ = sender.try_send(());
-        }
-    }));
     cx.spawn(async move |cx| {
         while presses.recv().await.is_ok() {
             cx.update(pressed);
@@ -45,8 +37,9 @@ pub fn init(cx: &mut App) {
     .detach();
 
     let mut hotkeys = Hotkeys {
-        manager,
-        current: Default::default(),
+        grabber: None,
+        presses: sender,
+        current: String::new(),
     };
     hotkeys.sync(cx);
     let settings = AppState::global(cx).settings.clone();
@@ -69,35 +62,77 @@ impl Hotkeys {
         } else {
             ""
         };
-        if self.current.0 == wanted {
+        if self.current == wanted {
             return;
         }
-        if let Some(old) = self.current.1.take()
+        self.current = wanted.into();
+        if let Err(error) = self.register(wanted) {
+            log::error!("Could not register the shortcut {wanted}: {error:#}");
+        } else if !wanted.is_empty() {
+            log::info!("Registered the shortcut {wanted}");
+        }
+    }
+
+    /// Releases the old shortcut and registers this one, unless it is empty.
+    fn register(&mut self, shortcut: &str) -> Result<()> {
+        if let Some(grabber) = &mut self.grabber {
+            grabber.release();
+        }
+        if shortcut.is_empty() {
+            return Ok(());
+        }
+        let accelerator: Accelerator = shortcut.parse().map_err(|error: String| anyhow!(error))?;
+        let grabber = match &mut self.grabber {
+            Some(grabber) => grabber,
+            none => none.insert(Grabber::new(self.presses.clone())?),
+        };
+        grabber.grab(&accelerator)
+    }
+}
+
+/// macOS and Windows deliver shortcuts through the event loop.
+#[cfg(not(target_os = "linux"))]
+struct Grabber {
+    manager: global_hotkey::GlobalHotKeyManager,
+    grabbed: Option<global_hotkey::hotkey::HotKey>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Grabber {
+    fn new(presses: Sender<()>) -> Result<Self> {
+        use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
+        let manager = global_hotkey::GlobalHotKeyManager::new()?;
+        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+            if event.state == HotKeyState::Pressed {
+                let _ = presses.try_send(());
+            }
+        }));
+        Ok(Self {
+            manager,
+            grabbed: None,
+        })
+    }
+
+    fn release(&mut self) {
+        if let Some(old) = self.grabbed.take()
             && let Err(error) = self.manager.unregister(old)
         {
             log::error!("Could not release the old shortcut: {error}");
         }
-        self.current.0 = wanted.into();
-        if !wanted.is_empty() {
-            match self.register(wanted) {
-                Ok(hotkey) => {
-                    log::info!("Registered the shortcut {wanted}");
-                    self.current.1 = Some(hotkey);
-                }
-                Err(error) => log::error!("Could not register the shortcut {wanted}: {error:#}"),
-            }
-        }
     }
 
-    fn register(&self, shortcut: &str) -> Result<HotKey> {
-        let accelerator: Accelerator = shortcut.parse().map_err(|error: String| anyhow!(error))?;
-        let hotkey = hotkey(&accelerator)?;
+    fn grab(&mut self, accelerator: &Accelerator) -> Result<()> {
+        let hotkey = hotkey(accelerator)?;
         self.manager.register(hotkey)?;
-        Ok(hotkey)
+        self.grabbed = Some(hotkey);
+        Ok(())
     }
 }
 
-fn hotkey(accelerator: &Accelerator) -> Result<HotKey> {
+#[cfg(not(target_os = "linux"))]
+fn hotkey(accelerator: &Accelerator) -> Result<global_hotkey::hotkey::HotKey> {
+    use anyhow::Context as _;
+    use global_hotkey::hotkey::{HotKey, Modifiers};
     let mut modifiers = Modifiers::empty();
     for (pressed, modifier) in [
         (accelerator.control, Modifiers::CONTROL),
@@ -115,7 +150,7 @@ fn hotkey(accelerator: &Accelerator) -> Result<HotKey> {
     Ok(HotKey::new(Some(modifiers), code))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "linux")))]
 mod tests {
     use super::*;
 

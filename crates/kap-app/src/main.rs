@@ -17,6 +17,8 @@ mod editor;
 mod exports;
 mod host;
 mod hotkeys;
+#[cfg(target_os = "linux")]
+mod hotkeys_x11;
 mod instance;
 mod links;
 mod login;
