@@ -1,6 +1,6 @@
 # Lints, tests and packages Kap, and releases it from main.
 #
-# As in the original Kap, the build job lints, tests and makes Kap-x64.dmg and Kap-arm64.dmg on a Mac.
+# As in the original Kap, the build-macos job lints, tests and makes Kap-x64.dmg and Kap-arm64.dmg on a Mac.
 # The others do the same on Linux and Windows.
 #
 # The free plan has 30,000 credits a month. A Mac costs 200 of them per minute and Windows 40, so
@@ -140,7 +140,7 @@ jobs:
             echo "Next release: $(cat next-version)"
       - persist_to_workspace: { root: ., paths: [next-version] }
 
-  build:
+  build-macos:
     macos: { xcode: "26.6" }
     resource_class: m4pro.medium
     steps:
@@ -247,10 +247,10 @@ workflows:
   build:
     jobs:
       - version
-      - build: { requires: [version], filters: { branches: { only: main } } }
+      - build-macos: { requires: [version], filters: { branches: { only: main } } }
       - build-linux: { requires: [version] }
       - build-windows: { requires: [version], filters: { branches: { only: main } } }
       - release:
-          requires: [build, build-linux, build-windows]
+          requires: [build-macos, build-linux, build-windows]
           context: kap-gpui-release
           filters: { branches: { only: main } }
