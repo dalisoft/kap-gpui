@@ -312,7 +312,7 @@ mod imp {
         let Some(main_thread) = MainThreadMarker::new() else {
             return;
         };
-        let copyright = NSString::from_str("Copyright © Wulkano");
+        let copyright = NSString::from_str("Copyright © Wulkano, Davlatjon Shavkatov");
         let key = ns_string!("Copyright");
         let options = NSDictionary::from_slices(&[key], &[&*copyright as &AnyObject]);
         let app = NSApplication::sharedApplication(main_thread);

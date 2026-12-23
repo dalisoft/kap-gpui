@@ -32,7 +32,7 @@ pub fn show_about(cx: &mut App) {
         let version = concat!(
             "Version ",
             env!("CARGO_PKG_VERSION"),
-            "\nCopyright © Wulkano"
+            "\nCopyright © Wulkano, Davlatjon Shavkatov"
         );
         crate::dialog::ask("Kap", version, &["OK"], cx).detach();
     }
