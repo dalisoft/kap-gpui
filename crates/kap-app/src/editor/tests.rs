@@ -62,6 +62,23 @@ fn keys_move_and_trim(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn controls_stay_while_the_pointer_is_on_them(cx: &mut TestAppContext) {
+    let (editor, cx) = editor(cx);
+    let bar = cx.debug_bounds("play-bar").unwrap();
+    let mut over = |position| {
+        cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| editor.read(cx).mouse_over)
+    };
+    assert!(over(gpui::point(bar.center().x, px(100.))));
+    for x in [bar.left() + px(20.), bar.center().x, bar.right() - px(20.)] {
+        assert!(over(gpui::point(x, bar.center().y)));
+    }
+    // Below the video are the export options.
+    assert!(!over(gpui::point(bar.center().x, bar.bottom() + px(40.))));
+}
+
+#[gpui::test]
 fn escape_closes_the_window(cx: &mut TestAppContext) {
     let (_, cx) = editor(cx);
     cx.simulate_keystrokes("escape");

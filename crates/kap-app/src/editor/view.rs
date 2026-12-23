@@ -17,9 +17,9 @@ use crate::{
 };
 use gpui::{
     Bounds, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
-    Render, SharedString, Window, canvas, div, hsla, img, linear_color_stop, linear_gradient,
-    prelude::*, px, relative, rgb,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, Pixels, Render, SharedString, Window, canvas, div, hsla, img, linear_color_stop,
+    linear_gradient, prelude::*, px, relative, rgb,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable, StyledExt, WindowExt,
@@ -53,7 +53,8 @@ pub struct Editor {
     volume_bar: Bounds<Pixels>,
     drag: Option<Drag>,
     hover: Option<Pixels>,
-    mouse_over: bool,
+    /// The pointer is over the video or something on top of it, which shows the controls.
+    pub(super) mouse_over: bool,
     /// Playback stopped only because the window lost focus.
     paused_by_blur: bool,
 }
@@ -343,6 +344,38 @@ impl Editor {
                 window.focus(&this.focus, cx);
                 this.toggle(cx);
             }))
+    }
+
+    /// Whether the pointer is over the video. Goes by position: the controls and their menu cover
+    /// the video, so `on_hover` would hide them as soon as the pointer reaches them.
+    fn pointer_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let set = move |mouse_over: bool, cx: &mut gpui::App| {
+                    view.update(cx, |this, cx| {
+                        if this.mouse_over != mouse_over {
+                            this.mouse_over = mouse_over;
+                            cx.notify();
+                        }
+                    });
+                };
+                let exited = set.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        set(bounds.contains(&event.position), cx);
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        exited(false, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
     }
 
     /// Registers window-wide mouse handlers while dragging, so the pointer may leave the bar.
@@ -722,12 +755,9 @@ impl Render for Editor {
                     .min_h_0()
                     .overflow_hidden()
                     .bg(gpui::black())
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.mouse_over = *hovered;
-                        cx.notify();
-                    }))
                     .child(self.video(window, cx))
                     .when(show_controls, |stage| stage.child(self.controls(cx)))
+                    .child(self.pointer_tracker(cx))
                     .child(self.drag_tracker(cx)),
             )
             .child(self.options.clone())
