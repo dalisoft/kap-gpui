@@ -1,13 +1,37 @@
 # Contributing
 
-1. [Fork](https://help.github.com/articles/fork-a-repo/) this repository to your own GitHub account and then [clone](https://help.github.com/articles/cloning-a-repository/) it to your local device
-2. Install the dependencies: `yarn`
-3. Build the code, start the app, and watch for changes: `yarn start`
+## Build
 
-To make sure that your code works in the finished app, you can generate the binary:
+Install [Rust](https://rustup.rs); the right version is picked up from `rust-toolchain.toml`. On Linux, also install the libraries listed in [the CI workflow](.github/workflows/ci.yml).
 
+```sh
+scripts/fetch-tools.sh target/debug # Once: ffmpeg, ffprobe and gifsicle
+cargo run -p kap-app
 ```
-$ yarn run pack
+
+`scripts/package.sh` builds the finished app into `dist/`.
+
+## Check
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-After that, you'll see the binary in the `dist` folder 😀
+## Commit
+
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org), because the version and the release notes are made from them:
+
+| Message | Next version |
+| --- | --- |
+| `fix: …`, `perf: …` | patch |
+| `feat: …`, `refactor: …` | minor |
+| `feat!: …`, or a `BREAKING CHANGE:` line in the body | major |
+| `docs: …`, `test: …`, `build: …`, `ci: …`, `chore: …`, `style: …` | no release |
+
+A scope is optional: `app`, `capture`, `core` or `plugins`, as in `fix(capture): …`.
+
+## Release
+
+Every push to `main` is built and tested on all systems. When it contains a change worth releasing, [release-me](https://github.com/dalisoft/release-me) creates the tag and the GitHub release, and the packages are added to it. There is nothing to do by hand.
