@@ -907,7 +907,10 @@ fn wait<T>(receiver: &mpsc::Receiver<Transfer<T>>) -> Result<T> {
         .map_err(|_| Error::other("macOS did not answer the screen recording request"))
 }
 
-fn shareable_content() -> Result<Retained<SCShareableContent>> {
+type ContentReply = std::result::Result<Retained<SCShareableContent>, Option<Retained<NSError>>>;
+
+/// Listing every window takes a while, so the caller can do other work before it waits.
+fn request_shareable_content() -> mpsc::Receiver<Transfer<ContentReply>> {
     let (reply, answer) = mpsc::channel();
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -921,7 +924,7 @@ fn shareable_content() -> Result<Retained<SCShareableContent>> {
             false, false, &handler,
         );
     }
-    wait(&answer)?.map_err(|error| completion_error("could not list the screens", error))
+    answer
 }
 
 fn completion_error(context: &str, error: Option<Retained<NSError>>) -> Error {
@@ -1033,11 +1036,15 @@ pub fn start(options: CaptureOptions) -> Result<Box<dyn Recording>> {
 }
 
 fn begin(options: CaptureOptions) -> Result<Box<dyn Recording>> {
-    let content = shareable_content()?;
-    let filter = content_filter(&content, options.display_id)?;
     let display = options.display_id as u32;
+    let bounds = from_cg_rect(CGDisplayBounds(display));
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return Err(Error::other("the selected display is not connected"));
+    }
     let scale = display_scale(display);
-    let area = pixel_rect(&from_cg_rect(CGDisplayBounds(display)), scale, options.crop)?;
+    let area = pixel_rect(&bounds, scale, options.crop)?;
+    // Answered while the microphone and the encoder are being opened.
+    let content = request_shareable_content();
     let microphone = options
         .audio_input
         .as_deref()
@@ -1053,6 +1060,9 @@ fn begin(options: CaptureOptions) -> Result<Box<dyn Recording>> {
         )?),
         changed: Condvar::new(),
     });
+    let content =
+        wait(&content)?.map_err(|error| completion_error("could not list the screens", error))?;
+    let filter = content_filter(&content, options.display_id)?;
     let tap = Tap::new(shared.clone());
     let queue = DispatchQueue::new("com.wulkano.kap.capture", None);
 
