@@ -39,10 +39,12 @@ impl Source {
 }
 
 pub fn audio_inputs() -> Result<Vec<AudioInput>> {
-    parse(
-        &pactl(["-f", "json", "list", "sources"])?,
-        &pactl(["-f", "json", "info"])?,
-    )
+    std::thread::scope(|scope| {
+        let info = scope.spawn(|| pactl(["-f", "json", "info"]));
+        let sources = pactl(["-f", "json", "list", "sources"]);
+        let info = info.join().expect("listing does not panic");
+        parse(&sources?, &info?)
+    })
 }
 
 fn pactl<const N: usize>(args: [&str; N]) -> Result<Vec<u8>> {
