@@ -269,13 +269,15 @@ impl Tools {
             label: CONVERTING.into(),
             ..Default::default()
         });
-        self.own(
-            &palette_args(options, &palette),
-            options,
-            CONVERTING,
-            &|_| {},
-            cancel,
-        )?;
+        if !drops_palette(options) {
+            self.own(
+                &palette_args(options, &palette),
+                options,
+                CONVERTING,
+                &|_| {},
+                cancel,
+            )?;
+        }
         // Sometimes if the clip is too short or fps too low, the palette is not generated.
         let palette = palette.exists().then_some(palette);
         let args = gif_args(options, palette.as_deref(), settings.loop_exports, output);
@@ -637,6 +639,12 @@ fn apng_args(options: &ConversionOptions, repeat: bool, output: &Path) -> Vec<Os
     }
     args.push(output.into());
     args
+}
+
+/// FFmpeg gives a palette the time 0, so the trim in `palette_args` cuts it when it starts at a
+/// later frame. That pass would read the whole recording and write nothing.
+fn drops_palette(options: &ConversionOptions) -> bool {
+    options.should_crop && options.start * f64::from(options.fps) >= 1.0
 }
 
 fn palette_args(options: &ConversionOptions, palette: &Path) -> Vec<OsString> {

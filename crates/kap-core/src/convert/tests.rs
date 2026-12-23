@@ -387,6 +387,26 @@ fn svt_replaces_a_missing_libaom() {
     assert!(info.has_audio);
 }
 
+/// `drops_palette` must agree with FFmpeg, or GIFs would lose a palette they had.
+#[test]
+fn skips_only_palettes_that_ffmpeg_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    for (start, dropped) in [(0.0, false), (0.04, false), (0.1, true), (2.0, true)] {
+        let options = ConversionOptions {
+            fps: 10,
+            input: short_clip(),
+            ..options(Format::Gif, "", (64, 36), (start, 4.0))
+        };
+        let palette = dir.path().join(format!("{start}.png"));
+        let args = palette_args(&options, &palette);
+        software()
+            .own(&args, &options, "", &|_| {}, &CancelToken::new())
+            .unwrap();
+        assert_eq!(drops_palette(&options), dropped, "{start}");
+        assert_eq!(!palette.exists(), dropped, "{start}");
+    }
+}
+
 #[test]
 fn gif_compression_is_optional() {
     let mut options = options(Format::Gif, "", (510, 286), (1.0, 4.0));
