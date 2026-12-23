@@ -582,6 +582,11 @@ impl Shared {
         Ok(())
     }
 
+    pub fn has_record_service(&self, name: &str, service: &str) -> bool {
+        self.plugin(name)
+            .is_ok_and(|plugin| plugin.service(ServiceKind::Record, service).is_ok())
+    }
+
     pub fn is_configured(&self, name: &str, service: &str) -> bool {
         self.plugin(name).is_ok_and(|plugin| {
             let values = self.values(&plugin);

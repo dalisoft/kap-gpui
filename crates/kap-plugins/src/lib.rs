@@ -156,6 +156,10 @@ impl PluginManager {
     pub fn set_config(&self, plugin: &str, key: &str, value: serde_json::Value) -> Result<()> {
         self.shared.set_config(plugin, key, value)
     }
+    /// Whether the plugin can be used and has this record service. Loads only this plugin.
+    pub fn has_record_service(&self, plugin: &str, service: &str) -> bool {
+        self.shared.has_record_service(plugin, service)
+    }
     /// Whether every required value of the service is present and valid.
     pub fn is_configured(&self, plugin: &str, service: &str) -> bool {
         self.shared.is_configured(plugin, service)

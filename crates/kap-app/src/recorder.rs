@@ -2,7 +2,7 @@
 use crate::{
     capture_backend::{self, Backend},
     cropper::{self, geometry},
-    dialog, editor, exports, host, services,
+    dialog, editor, exports, host,
     state::{self, AppState},
 };
 use gpui::{App, AppContext as _, AsyncApp, Entity, FutureExt as _, Global, Task};
@@ -10,6 +10,7 @@ use kap_capture::{Permission, Recording};
 use kap_core::{CaptureOptions, Error, Rect, Result, history::ActiveRecording};
 use kap_plugins::{PluginManager, RecordHook};
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, TryLockError,
@@ -673,20 +674,27 @@ pub fn set_repairing(repairing: bool, cx: &mut App) {
     Recorder::global(cx).update(cx, |recorder, _| recorder.repairing = repairing);
 }
 
+/// Loads only the plugins that are turned on: the first load runs a plugin's code, and all of
+/// them would delay the recording.
 fn enabled_services(plugins: &PluginManager, enabled: &[String]) -> Vec<Service> {
-    if enabled.is_empty() {
-        return Vec::new();
-    }
-    services::list(plugins.installed())
+    let enabled: BTreeSet<_> = enabled.iter().filter_map(|id| split_service(id)).collect();
+    enabled
         .into_iter()
-        .map(|service| Service {
-            plugin: service.plugin,
-            title: service.title,
+        .filter(|(plugin, title)| plugins.has_record_service(plugin, title))
+        .filter(|(plugin, title)| plugins.is_configured(plugin, title))
+        .map(|(plugin, title)| Service {
+            plugin: plugin.into(),
+            title: title.into(),
             state: serde_json::json!({}),
         })
-        .filter(|service| enabled.contains(&services::id(&service.plugin, &service.title)))
-        .filter(|service| plugins.is_configured(&service.plugin, &service.title))
         .collect()
+}
+
+/// The reverse of [`crate::services::id`]. Titles may contain slashes; npm names contain one
+/// exactly when they start with a scope.
+fn split_service(id: &str) -> Option<(&str, &str)> {
+    let index = id.match_indices('/').nth(id.starts_with('@').into())?.0;
+    Some((&id[..index], &id[index + 1..]))
 }
 
 /// Runs one hook of every enabled service. A failing plugin never stops the recording.
@@ -802,6 +810,28 @@ mod tests {
         backend
     }
 
+    /// Plugin threads may outlive a test, which GPUI doesn't allow for the app's own host.
+    struct NoHost;
+    impl kap_plugins::Host for NoHost {
+        fn copy_to_clipboard(&self, _: &str) {}
+        fn notify(&self, _: &str, _: &str) {}
+        fn open_url(&self, _: &str) {}
+        fn reveal(&self, _: &std::path::Path) {}
+    }
+
+    fn plugins_in(dir: &std::path::Path) -> PluginManager {
+        PluginManager::new(dir.into(), Arc::new(NoHost))
+    }
+
+    /// Adds a plugin under development.
+    fn add_plugin(plugins: &PluginManager, name: &str, code: &str) {
+        let dir = plugins.dir().join("dev").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({"name": name, "version": "1.0.0", "main": "index.js"});
+        std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        std::fs::write(dir.join("index.js"), code).unwrap();
+    }
+
     fn count(counter: &std::sync::atomic::AtomicUsize) -> usize {
         counter.load(Ordering::SeqCst)
     }
@@ -881,6 +911,36 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.update(|cx| cropper::is_open(cx)));
         assert_eq!(count(&fake.started), 0, "recording needs another press");
+    }
+
+    #[test]
+    fn splits_services_after_the_npm_name() {
+        assert_eq!(split_service("kap-a/Do/it"), Some(("kap-a", "Do/it")));
+        assert_eq!(split_service("@me/kap-a/Do"), Some(("@me/kap-a", "Do")));
+        assert_eq!(split_service("@me/kap-a"), None);
+        assert_eq!(split_service("kap-a"), None);
+    }
+
+    #[test]
+    fn loads_only_plugins_that_are_turned_on() {
+        let folder = tempfile::tempdir().unwrap();
+        let plugins = plugins_in(&folder.path().join("plugins"));
+        let marker = |name: &str| folder.path().join(name);
+        for name in ["kap-on", "kap-off"] {
+            let code = format!(
+                "require('fs').writeFileSync({:?}, '');
+                exports.recordServices = [{{title: 'Do/it', willStartRecording() {{}}}}];",
+                marker(name)
+            );
+            add_plugin(&plugins, name, &code);
+        }
+        let enabled = ["kap-on/Do/it", "kap-on/Gone", "kap-gone/Do"].map(String::from);
+        let services = enabled_services(&plugins, &enabled);
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].plugin, "kap-on");
+        assert_eq!(services[0].title, "Do/it");
+        assert!(marker("kap-on").exists());
+        assert!(!marker("kap-off").exists());
     }
 
     #[gpui::test]
