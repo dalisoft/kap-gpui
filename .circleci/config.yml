@@ -24,7 +24,8 @@ x-env: &env
 x-linux: &linux
   # The oldest supported Ubuntu, so that the packages run on it too.
   machine: { image: "ubuntu-2204:current" }
-  resource_class: large
+  # The largest one in the free plan. It costs 36 credits a minute; the older "large" costs 20.
+  resource_class: large.gen2
 
 x-linux-packages: &linux-packages |
   sudo apt-get install -y --no-install-recommends git curl make ninja-build nasm perl python3 \
