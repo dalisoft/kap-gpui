@@ -626,7 +626,7 @@ fn is_argument_error(error: &crate::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn text(args: Vec<OsString>) -> String {
@@ -787,10 +787,22 @@ mod tests {
         assert_eq!(RUNS.load(Ordering::Relaxed), 1);
     }
 
+    /// Writes a script that stands in for FFmpeg and must accept `-encoders`.
+    #[cfg(unix)]
+    pub(crate) fn write_script(script: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(script, text).unwrap();
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A process forked by another test can hold the file open for a moment.
+        while let Err(error) = std::process::Command::new(script).arg("-encoders").output() {
+            assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// A stand-in for FFmpeg that lists every encoder, logs each test and then runs `body`.
     #[cfg(unix)]
     fn fake_ffmpeg(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("ffmpeg");
         let text = format!(
             r#"#!/bin/sh
@@ -803,16 +815,7 @@ cd '{0}'
 "#,
             dir.display()
         );
-        std::fs::write(&script, text).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // A process forked by another test can hold the file open for a moment.
-        while let Err(error) = std::process::Command::new(&script)
-            .arg("-encoders")
-            .output()
-        {
-            assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        write_script(&script, &text);
         script
     }
 

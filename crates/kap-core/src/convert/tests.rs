@@ -537,7 +537,6 @@ fn cancel_is_prompt_and_leaves_nothing() {
 /// that do not fail are done by libx264 or libx265.
 #[cfg(unix)]
 fn fake_gpu(dir: &Path, fails: &str) -> Tools {
-    use std::os::unix::fs::PermissionsExt;
     let mut tools = software();
     let script = format!(
         r#"#!/bin/bash
@@ -562,8 +561,7 @@ exec "$real" "${{args[@]}}"
         dir.join("log").display(),
     );
     let program = dir.join("ffmpeg");
-    fs::write(&program, script).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    hw::tests::write_script(&program, &script);
     tools.ffmpeg = program;
     tools.detected.hardware = Hardware {
         h264: Some(Backend::VideoToolbox),
