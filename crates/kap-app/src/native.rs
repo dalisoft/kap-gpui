@@ -55,6 +55,10 @@ impl NativeWindow {
 #[cfg(target_os = "macos")]
 pub use imp::show_about_panel;
 
+/// Shows the Dock icon, and with it the menu bar while Kap is in front.
+#[cfg(target_os = "macos")]
+pub use imp::show_in_dock;
+
 /// Whether the Option key is down, for clicks that don't report it.
 #[cfg(target_os = "macos")]
 pub use imp::option_pressed;
@@ -107,10 +111,11 @@ mod imp {
         runtime::AnyObject, sel,
     };
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationOptions, NSControlStateValueOn, NSEvent,
-        NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSRunningApplication, NSScreen,
-        NSScreenSaverWindowLevel, NSView, NSWindow, NSWindowAnimationBehavior,
-        NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask, NSWorkspace,
+        NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
+        NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem,
+        NSRunningApplication, NSScreen, NSScreenSaverWindowLevel, NSView, NSWindow,
+        NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowSharingType,
+        NSWindowStyleMask, NSWorkspace,
     };
     use objc2_foundation::{
         NSCopying as _, NSDictionary, NSNumber, NSObject, NSPoint, NSPointInRect, NSSize, NSString,
@@ -313,6 +318,21 @@ mod imp {
         let app = NSApplication::sharedApplication(main_thread);
         // SAFETY: "Copyright" is a documented option and takes a string.
         unsafe { app.orderFrontStandardAboutPanelWithOptions(&options) };
+    }
+
+    pub fn show_in_dock(show: bool) {
+        let Some(main_thread) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(main_thread);
+        let policy = if show {
+            NSApplicationActivationPolicy::Regular
+        } else {
+            NSApplicationActivationPolicy::Accessory
+        };
+        if app.activationPolicy() != policy {
+            app.setActivationPolicy(policy);
+        }
     }
 
     pub fn option_pressed() -> bool {

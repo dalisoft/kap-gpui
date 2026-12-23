@@ -38,6 +38,22 @@ pub fn show_about(cx: &mut App) {
     }
 }
 
+/// Kap has a Dock icon while it has windows, as in Kap 3. The area selection doesn't count.
+#[cfg(target_os = "macos")]
+fn follow_windows(cx: &mut App) {
+    fn update(cx: &mut App) {
+        // The window that caused this may still be in use.
+        cx.defer(|cx| {
+            let mut windows = cx.windows().into_iter();
+            let show = windows.any(|window| !crate::cropper::is_overlay(window, cx));
+            cx.spawn(async move |_| native::show_in_dock(show)).detach();
+        });
+    }
+    cx.observe_new(|_: &mut gpui_component::Root, _, cx| update(cx))
+        .detach();
+    cx.on_window_closed(|cx, _| update(cx)).detach();
+}
+
 fn with_window(cx: &mut App, act: impl FnOnce(&mut gpui::Window) + 'static) {
     if let Some(window) = cx.active_window() {
         cx.defer(move |cx| {
@@ -64,6 +80,8 @@ pub fn init(cx: &mut App) {
     if !cfg!(target_os = "macos") {
         return;
     }
+    #[cfg(target_os = "macos")]
+    follow_windows(cx);
     cx.on_action(|_: &Minimize, cx| with_window(cx, |window| window.minimize_window()));
     cx.on_action(|_: &Zoom, cx| with_window(cx, |window| window.zoom_window()));
     cx.on_action(|_: &BringAllToFront, cx| cx.activate(true));

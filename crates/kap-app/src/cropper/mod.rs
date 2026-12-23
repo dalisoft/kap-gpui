@@ -529,6 +529,15 @@ pub fn set_ratio(width: u32, height: u32, cx: &mut App) {
     });
 }
 
+/// Whether a window covers a display to select an area, rather than being an ordinary window.
+#[cfg(target_os = "macos")]
+pub fn is_overlay(window: AnyWindowHandle, cx: &App) -> bool {
+    window
+        .downcast::<Root>()
+        .and_then(|window| window.read(cx).ok())
+        .is_some_and(|root| root.view().clone().downcast::<Overlay>().is_ok())
+}
+
 /// Selects a window's area on the display that shows most of it and brings its app to the front.
 pub fn select_window(window: &WindowInfo, cx: &mut App) {
     let Some(open) = current(cx) else { return };
