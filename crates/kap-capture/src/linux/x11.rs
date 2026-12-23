@@ -11,11 +11,15 @@ use std::{
 };
 use x11rb::{
     connection::Connection,
+    cookie::Cookie,
     protocol::{
         randr::ConnectionExt as _,
-        xproto::{Atom, AtomEnum, ConnectionExt as _, MapState, Window},
+        xproto::{
+            Atom, AtomEnum, ConnectionExt as _, GetGeometryReply, GetPropertyReply,
+            GetWindowAttributesReply, MapState, TranslateCoordinatesReply, Window,
+        },
     },
-    rust_connection::{ReplyError, RustConnection},
+    rust_connection::{ConnectionError, ReplyError, RustConnection},
 };
 
 x11rb::atom_manager! {
@@ -197,13 +201,19 @@ pub fn windows() -> Result<Vec<WindowInfo>> {
             .numbers(root, atoms._NET_CLIENT_LIST, AtomEnum::WINDOW)
             .map_err(failed)?;
     }
-    // The list is bottom to top.
-    Ok(windows
+    // Everything is asked before the first answer is read, so it takes one round trip to the
+    // server instead of ten for each window. The list is bottom to top.
+    let questions: Vec<_> = windows
         .into_iter()
         .rev()
-        .filter_map(|window| {
+        .map(|window| Ok((window, properties.ask(window, root)?)))
+        .collect::<std::result::Result<_, ConnectionError>>()
+        .map_err(failed)?;
+    Ok(questions
+        .into_iter()
+        .filter_map(|(window, questions)| {
             // A window may close while we ask about it.
-            properties.describe(window, root, scale).unwrap_or(None)
+            questions.describe(window, &atoms, scale).unwrap_or(None)
         })
         .collect())
 }
@@ -214,47 +224,83 @@ struct Properties<'a> {
 }
 
 impl Properties<'_> {
+    fn property(
+        &self,
+        window: Window,
+        property: Atom,
+        kind: impl Into<Atom>,
+    ) -> std::result::Result<Answer<'_, GetPropertyReply>, ConnectionError> {
+        self.connection
+            .get_property(false, window, property, kind, 0, 4096)
+    }
+
     fn numbers(
         &self,
         window: Window,
         property: Atom,
         kind: AtomEnum,
     ) -> std::result::Result<Vec<u32>, ReplyError> {
-        let reply = self
-            .connection
-            .get_property(false, window, property, kind, 0, 4096)?
-            .reply()?;
-        Ok(reply.value32().map(Iterator::collect).unwrap_or_default())
+        numbers(self.property(window, property, kind)?)
     }
 
-    fn text(
-        &self,
-        window: Window,
-        property: Atom,
-        kind: Atom,
-    ) -> std::result::Result<Vec<u8>, ReplyError> {
-        let reply = self
-            .connection
-            .get_property(false, window, property, kind, 0, 4096)?
-            .reply()?;
-        Ok(reply.value)
-    }
-
-    fn describe(
+    fn ask(
         &self,
         window: Window,
         root: Window,
+    ) -> std::result::Result<Questions<'_>, ConnectionError> {
+        let atoms = self.atoms;
+        let connection = self.connection;
+        Ok(Questions {
+            pid: self.property(window, atoms._NET_WM_PID, AtomEnum::CARDINAL)?,
+            attributes: connection.get_window_attributes(window)?,
+            states: self.property(window, atoms._NET_WM_STATE, AtomEnum::ATOM)?,
+            types: self.property(window, atoms._NET_WM_WINDOW_TYPE, AtomEnum::ATOM)?,
+            title: self.property(window, atoms._NET_WM_NAME, atoms.UTF8_STRING)?,
+            old_title: self.property(window, AtomEnum::WM_NAME.into(), AtomEnum::ANY)?,
+            class: self.property(window, AtomEnum::WM_CLASS.into(), AtomEnum::STRING)?,
+            geometry: connection.get_geometry(window)?,
+            origin: connection.translate_coordinates(window, root, 0, 0)?,
+            frame: self.property(window, atoms._NET_FRAME_EXTENTS, AtomEnum::CARDINAL)?,
+            shadow: self.property(window, atoms._GTK_FRAME_EXTENTS, AtomEnum::CARDINAL)?,
+        })
+    }
+}
+
+type Answer<'a, Reply> = Cookie<'a, RustConnection, Reply>;
+
+fn numbers(answer: Answer<GetPropertyReply>) -> std::result::Result<Vec<u32>, ReplyError> {
+    let reply = answer.reply()?;
+    Ok(reply.value32().map(Iterator::collect).unwrap_or_default())
+}
+
+/// Requests about one window whose answers are on their way.
+struct Questions<'a> {
+    pid: Answer<'a, GetPropertyReply>,
+    attributes: Answer<'a, GetWindowAttributesReply>,
+    states: Answer<'a, GetPropertyReply>,
+    types: Answer<'a, GetPropertyReply>,
+    title: Answer<'a, GetPropertyReply>,
+    old_title: Answer<'a, GetPropertyReply>,
+    class: Answer<'a, GetPropertyReply>,
+    geometry: Answer<'a, GetGeometryReply>,
+    origin: Answer<'a, TranslateCoordinatesReply>,
+    frame: Answer<'a, GetPropertyReply>,
+    shadow: Answer<'a, GetPropertyReply>,
+}
+
+impl Questions<'_> {
+    fn describe(
+        self,
+        window: Window,
+        atoms: &Atoms,
         scale: f64,
     ) -> std::result::Result<Option<WindowInfo>, ReplyError> {
-        let atoms = self.atoms;
-        let pid = self.numbers(window, atoms._NET_WM_PID, AtomEnum::CARDINAL)?;
-        if pid.first() == Some(&std::process::id()) {
+        if numbers(self.pid)?.first() == Some(&std::process::id()) {
             return Ok(None);
         }
-        let attributes = self.connection.get_window_attributes(window)?.reply()?;
-        let states = self.numbers(window, atoms._NET_WM_STATE, AtomEnum::ATOM)?;
-        let types = self.numbers(window, atoms._NET_WM_WINDOW_TYPE, AtomEnum::ATOM)?;
-        if attributes.map_state != MapState::VIEWABLE
+        let states = numbers(self.states)?;
+        let types = numbers(self.types)?;
+        if self.attributes.reply()?.map_state != MapState::VIEWABLE
             || states.contains(&atoms._NET_WM_STATE_HIDDEN)
             || types.contains(&atoms._NET_WM_WINDOW_TYPE_DESKTOP)
             || types.contains(&atoms._NET_WM_WINDOW_TYPE_DOCK)
@@ -262,25 +308,22 @@ impl Properties<'_> {
             return Ok(None);
         }
 
-        let mut title = self.text(window, atoms._NET_WM_NAME, atoms.UTF8_STRING)?;
+        let mut title = self.title.reply()?.value;
         if title.is_empty() {
-            title = self.text(window, AtomEnum::WM_NAME.into(), AtomEnum::ANY.into())?;
+            title = self.old_title.reply()?.value;
         }
-        let class = self.text(window, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into())?;
+        let class = self.class.reply()?.value;
 
-        let geometry = self.connection.get_geometry(window)?.reply()?;
-        let origin = self
-            .connection
-            .translate_coordinates(window, root, 0, 0)?
-            .reply()?;
+        let geometry = self.geometry.reply()?;
+        let origin = self.origin.reply()?;
         let content = Region {
             x: i32::from(origin.dst_x),
             y: i32::from(origin.dst_y),
             width: u32::from(geometry.width),
             height: u32::from(geometry.height),
         };
-        let frame = self.numbers(window, atoms._NET_FRAME_EXTENTS, AtomEnum::CARDINAL)?;
-        let shadow = self.numbers(window, atoms._GTK_FRAME_EXTENTS, AtomEnum::CARDINAL)?;
+        let frame = numbers(self.frame)?;
+        let shadow = numbers(self.shadow)?;
         Ok(Some(WindowInfo {
             id: u64::from(window),
             app_name: app_name(&class),
