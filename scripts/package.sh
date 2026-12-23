@@ -3,6 +3,8 @@
 # macOS: KAP_SIGN_IDENTITY picks a certificate. A stable one keeps the screen recording permission
 # across updates; without it the app is signed ad hoc and macOS asks again after every update.
 set -euo pipefail
+# Packaged files are readable by everyone and writable only by their owner, whatever the builder uses.
+umask 022
 cd "$(dirname "$0")/.."
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -41,6 +43,7 @@ case "$target" in
     ;;
   *linux*)
     root=$(mktemp -d "${TMPDIR:-/tmp}/kap.XXXXXX")
+    chmod 755 "$root" # mktemp makes it private, and it becomes the package's top folder.
     # Private helpers sit next to the executable; only a link goes on PATH.
     install -Dm755 "$out/kap" "$root/usr/lib/kap/kap"
     scripts/fetch-tools.sh "$root/usr/lib/kap" linux "$arch"
