@@ -10,6 +10,9 @@ use std::{
 };
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Decoded frames FFmpeg may hold, over all samples, so that one decode gives both the palette
+/// and the GIF.
+const BUFFER_BYTES: u64 = 512 << 20;
 
 /// Estimated GIF size in bytes from short sample encodes.
 pub fn estimate(
@@ -21,6 +24,7 @@ pub fn estimate(
         ffmpeg: ffmpeg::ffmpeg_path()?,
         gifsicle: ffmpeg::gifsicle_path(),
         temporary_root: std::env::temp_dir(),
+        buffer_bytes: BUFFER_BYTES,
     }
     .estimate(options, settings, cancel)
 }
@@ -29,6 +33,7 @@ struct Estimator {
     ffmpeg: PathBuf,
     gifsicle: Option<PathBuf>,
     temporary_root: PathBuf,
+    buffer_bytes: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -69,6 +74,13 @@ fn samples(options: &ConversionOptions) -> Result<Vec<Sample>> {
     Ok([0.0, 0.5, 1.0].map(at).into())
 }
 
+/// Memory needed to hold every scaled frame of a sample.
+fn frame_bytes(options: &ConversionOptions, sample: &Sample) -> u64 {
+    // The frame rate filter can add a frame at the end.
+    let frames = (sample.duration * f64::from(options.fps)).ceil() as u64 + 1;
+    frames.saturating_mul(u64::from(options.width) * u64::from(options.height) * 4)
+}
+
 fn list(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
@@ -99,22 +111,31 @@ impl Estimator {
             source.extend(list(&["-t", &sample.duration.to_string()]));
             source.extend(["-i".into(), input.clone().into()]);
 
-            // Separate passes avoid buffering an entire high-resolution clip in memory.
-            let mut args = source.clone();
-            args.extend(list(&["-vf", &format!("{filter},palettegen")]));
-            args.push(palette.clone().into());
-            step("ffmpeg", &self.ffmpeg, &args, cancel)?;
+            let repeat = if settings.loop_exports { "0" } else { "-1" };
+
+            // Decoding dominates, so small samples are decoded once and split. Large ones take
+            // two passes, which avoids holding every frame in memory.
+            let buffer = self.buffer_bytes / samples.len() as u64;
+            let graph = if frame_bytes(options, sample) <= buffer {
+                format!("[0:v]{filter},split[x][y];[y]palettegen[p];[x][p]paletteuse")
+            } else {
+                let mut args = source.clone();
+                args.extend(list(&["-vf", &format!("{filter},palettegen")]));
+                args.push(palette.clone().into());
+                step("ffmpeg", &self.ffmpeg, &args, cancel)?;
+                source.extend(["-i".into(), palette.clone().into()]);
+                format!("[0:v]{filter}[x];[x][1:v]paletteuse")
+            };
 
             let mut args = source;
-            args.extend(["-i".into(), palette.clone().into()]);
             args.extend(list(&[
                 "-filter_complex_threads",
                 "1",
                 "-filter_complex",
-                &format!("[0:v]{filter}[x];[x][1:v]paletteuse"),
+                &graph,
                 "-an",
                 "-loop",
-                if settings.loop_exports { "0" } else { "-1" },
+                repeat,
             ]));
             args.push(output.clone().into());
             step("ffmpeg", &self.ffmpeg, &args, cancel)?;
@@ -196,6 +217,7 @@ mod tests {
             ffmpeg: ffmpeg::ffmpeg_path().unwrap(),
             gifsicle: ffmpeg::gifsicle_path(),
             temporary_root: root.into(),
+            buffer_bytes: BUFFER_BYTES,
         }
     }
 
@@ -252,6 +274,22 @@ mod tests {
         assert!(large > 1000 && large > small);
         assert!(large > size(&options(1.0, 1.5)));
         assert!(is_empty(root.path()));
+    }
+
+    #[test]
+    fn one_and_two_passes_give_the_same_size() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(0.0, 8.0);
+        let size = |buffer_bytes| {
+            let estimator = Estimator {
+                buffer_bytes,
+                ..estimator(root.path())
+            };
+            estimator
+                .estimate(&options, &Settings::default(), &CancelToken::new())
+                .unwrap()
+        };
+        assert_eq!(size(BUFFER_BYTES), size(0));
     }
 
     #[test]
