@@ -10,15 +10,68 @@
 ## What's different
 
 - **Cross-platform:** one app for macOS, Linux and Windows, with the look of Kap 3.
-- **Faster:** the interface is drawn on the graphics card and there is no browser or Node.js inside. Video work runs in separate processes.
-- **Hardware encoding and decoding:** VideoToolbox on Mac, and NVIDIA NVENC/NVDEC, Intel Quick Sync, AMD AMF and VA-API elsewhere. Kap picks what the computer supports and falls back to software.
+- **Faster and lighter:** the interface is drawn on the graphics card and there is no browser or Node.js inside. See [Performance](#performance).
+- **Hardware encoding and decoding:** Apple, NVIDIA, Intel and AMD, picked automatically. See [Hardware encoding and decoding](#hardware-encoding-and-decoding).
 - **Small files with high quality:** H.265 by default, plus H.264, AV1, WebM, GIF and APNG.
-- **Plugins:** Kap's plugins run in a built-in JavaScript runtime, without Node.js or npm.
-- **Fixes:** longer recordings, trimming, GIF size estimates, crash recovery and more. See the [commits](https://github.com/dalisoft/kap-gpui/commits/main).
+
+### New features
+
+- Crash recovery: an interrupted recording is put back together at the next start.
+- An estimate of the GIF size before you export, made from short sample encodes.
+- H.265 recordings and videos open in the editor, and trimmed exports start at the trimmed part instead of decoding everything before it.
+- Every finished export can be copied to the clipboard, whatever its format.
+- Kap's plugins run in a built-in JavaScript runtime, without Node.js or npm. Memory, downloads and child processes of plugins are limited.
+
+### Fixes
+
+- Displays above 4096 × 2304 pixels are recorded as H.265 on Apple silicon, because its H.264 encoder can't take them.
+- Sound and picture stay in step, and frames that macOS delivers slightly early are no longer dropped.
+- GIFs with a trimmed start get the colors of their own part.
+- A slow plugin doesn't freeze Kap or delay the editor.
+- A canceled export doesn't disturb its retry.
+- Logging out right after you stop doesn't lose the recording.
+- Only your own user account can read your recordings.
+
+The [commits](https://github.com/dalisoft/kap-gpui/commits/main) have the full list.
+
+## Hardware encoding and decoding
+
+Both are on by default and can be turned off in Preferences. Kap makes a short test encode with each encoder and uses only those that work on your computer. If none does, or an export fails on the hardware, Kap uses software (x264, x265 and others).
+
+| Hardware | Encoder | Decoder | Systems |
+| --- | --- | --- | --- |
+| Apple | VideoToolbox | VideoToolbox (Apple silicon) | macOS |
+| NVIDIA | NVENC | NVDEC | Linux, Windows |
+| Intel | Quick Sync | Quick Sync | Linux, Windows |
+| AMD, including Ryzen integrated graphics | AMF | D3D11VA | Windows |
+| AMD and other graphics cards with a VA-API driver | VA-API | VA-API | Linux |
+
+The encoders cover H.264, H.265 and AV1, as far as your hardware does. Apple's has no AV1 encoder. GIF, WebM and APNG are always encoded in software.
+
+## Performance
+
+Measured on a Mac with an M1 Max (10 cores) and macOS 15.8.
+
+| | Kap 3.6.0 (Electron) | Kap GPUI |
+| --- | --- | --- |
+| Size of the installed app | 289 MB | 128 MB |
+
+FFmpeg and FFprobe are 86 MB of the 128 MB. While it waits in the menu bar, Kap GPUI is a single process with a memory footprint of 29 MB that uses 0.0% of the processor. There are no numbers for Kap 3 in the same state yet.
+
+Exporting a 10-second 4K screen recording at 60 fps (code on screen, partly scrolling):
+
+| Export | Time | Processor time | File size | Quality (SSIM) |
+| --- | --- | --- | --- | --- |
+| H.265, Apple hardware (default) | 6.6 s | 1.3 s | 1.50 MB | 0.9989 |
+| H.265, software | 28.7 s | 183.1 s | 1.03 MB | 0.9985 |
+| H.264, Apple hardware | 6.6 s | 1.3 s | 1.43 MB | 0.9972 |
+| H.264, software | 5.0 s | 34.7 s | 1.25 MB | 0.9992 |
+
+Processor time adds up all cores, so it shows how much work is left for your other apps and battery. With H.265, the hardware is 4 times as fast for about 1% of the processor work. Software makes the smallest files, and its H.264 is a little faster on a computer with this many cores. This is one run with one generated clip, so expect other numbers for your recordings.
 
 ## Status
 
-This is a pre-release. macOS on Apple silicon is tested the most. Linux (X11 and Wayland) and Windows build and pass their automated tests, but recording and the hardware encoders have not been tried on many real computers yet.
+This is a pre-release. macOS on Apple silicon is tested the most. Recording on Linux (X11 and Wayland) and Windows has not been tried on many real computers yet. Of the hardware encoders, only Apple's has been tried on real hardware so far; the others are covered by automated tests that stand in for the hardware.
 
 ## Get Kap
 
