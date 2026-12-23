@@ -10,7 +10,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::OnceLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Generous, because the first use of a GPU driver can take seconds.
@@ -102,8 +102,10 @@ pub(crate) fn detected() -> &'static Detected {
     static DETECTED: OnceLock<Detected> = OnceLock::new();
     DETECTED.get_or_init(|| match ffmpeg::ffmpeg_path() {
         Ok(ffmpeg) => {
-            let found = detect_with(&ffmpeg, std::env::consts::OS, &render_nodes());
-            log::info!("Detected {found:?}");
+            let started = Instant::now();
+            let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+            let found = detect_with(&ffmpeg, os, arch, &render_nodes());
+            log::info!("Detected {found:?} in {:?}", started.elapsed());
             found
         }
         Err(error) => {
@@ -279,76 +281,169 @@ fn decode_method(backend: Backend) -> (&'static str, &'static str) {
     }
 }
 
+/// Runs a few probes at once, never more than one encode per codec next to the decoder sample,
+/// which is encoded in software.
+fn detect_with(ffmpeg: &Path, os: &str, arch: &str, nodes: &[PathBuf]) -> Detected {
+    let decoders = decode_candidates(os, arch);
+    let dir = tempfile::tempdir()
+        .inspect_err(|error| log::warn!("Hardware decoding not tested: {error}"))
+        .ok();
+    let sample = dir.as_ref().map(|dir| dir.path().join("sample.mp4"));
+    let without_gpu = os == "linux" && nodes.is_empty();
+    std::thread::scope(|scope| {
+        let write = |sample| write_software_sample(ffmpeg, sample);
+        // Without a render node there is rarely anything to decode with, so wait for an encoder.
+        let early = sample
+            .as_deref()
+            .filter(|_| !decoders.is_empty() && !without_gpu)
+            .map(|sample| scope.spawn(move || write(sample)));
+        let mut found = select_encoders(ffmpeg, os, nodes);
+        let early = early.map(|thread| {
+            thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        let hardware = &found.hardware;
+        let encoders = [hardware.h264, hardware.hevc, hardware.av1];
+        if let Some(sample) = &sample
+            && !decoders.is_empty()
+            && !(without_gpu && encoders == [None; 3])
+        {
+            let written = early
+                .unwrap_or_else(|| write(sample))
+                .or_else(|error| write_hardware_sample(ffmpeg, sample, &found, error));
+            match written {
+                Ok(()) => select_decoder(ffmpeg, decoders, nodes, sample, &mut found),
+                Err(error) => log::warn!("Hardware decoding not tested: {error}"),
+            }
+        }
+        found
+    })
+}
+
 /// Quick Sync, VA-API and AMF reach the GPU through a render node on Linux. NVIDIA's driver has
 /// its own devices, which may not exist before its first use.
 fn is_possible(backend: Backend, os: &str, nodes: &[PathBuf]) -> bool {
     os != "linux" || backend == Backend::Nvenc || !nodes.is_empty()
 }
 
-fn detect_with(ffmpeg: &Path, os: &str, nodes: &[PathBuf]) -> Detected {
+fn select_encoders(ffmpeg: &Path, os: &str, nodes: &[PathBuf]) -> Detected {
     let listed = ffmpeg::encoders(ffmpeg);
     let mut found = Detected::default();
-    let mut select = |codec: Codec| {
-        for &backend in encode_candidates(os) {
-            if !is_possible(backend, os, nodes) {
-                continue;
-            }
-            let name = format!("{}_{}", codec.name(), backend.suffix());
-            if listed.as_ref().is_some_and(|names| !names.contains(&name)) {
-                continue;
-            }
-            if backend != Backend::Vaapi {
-                if test_encode(ffmpeg, backend, codec, None).is_ok() {
-                    return Some(backend);
-                }
-                continue;
-            }
-            // All codecs share one device, the first that can encode anything.
-            let known = found.vaapi_device.clone();
-            let usable = known
-                .as_ref()
-                .map_or(nodes, std::slice::from_ref)
-                .iter()
-                .find(|node| test_encode(ffmpeg, backend, codec, Some(node)).is_ok());
-            if let Some(node) = usable {
-                found.vaapi_device = Some(node.clone());
-                return Some(backend);
-            }
+    for &backend in encode_candidates(os) {
+        if !is_possible(backend, os, nodes) {
+            continue;
         }
-        None
-    };
-    let [h264, hevc, av1] = Codec::ALL.map(&mut select);
-    found.hardware = Hardware {
-        h264,
-        hevc,
-        av1,
-        decode: None,
-    };
-    select_decoder(ffmpeg, os, nodes, &mut found);
+        let wanted: Vec<_> = Codec::ALL
+            .into_iter()
+            .filter(|&codec| found.hardware.encoder(codec).is_none())
+            .filter(|codec| {
+                let name = format!("{}_{}", codec.name(), backend.suffix());
+                listed.as_ref().is_none_or(|names| names.contains(&name))
+            })
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        let passed = if backend == Backend::Vaapi {
+            let Some((node, passed)) = select_vaapi_node(ffmpeg, &wanted, nodes) else {
+                continue;
+            };
+            found.vaapi_device = Some(node);
+            passed
+        } else {
+            test_codecs(ffmpeg, backend, &wanted, None)
+        };
+        for codec in passed {
+            let slot = match codec {
+                Codec::H264 => &mut found.hardware.h264,
+                Codec::Hevc => &mut found.hardware.hevc,
+                Codec::Av1 => &mut found.hardware.av1,
+            };
+            *slot = Some(backend);
+        }
+    }
     found
 }
 
-fn select_decoder(ffmpeg: &Path, os: &str, nodes: &[PathBuf], found: &mut Detected) {
-    let candidates = decode_candidates(os, std::env::consts::ARCH);
+/// All codecs share one device: the first that encodes the most important codec possible.
+fn select_vaapi_node(
+    ffmpeg: &Path,
+    wanted: &[Codec],
+    nodes: &[PathBuf],
+) -> Option<(PathBuf, Vec<Codec>)> {
+    let mut usable = Vec::new();
+    for node in nodes {
+        let passed = test_codecs(ffmpeg, Backend::Vaapi, wanted, Some(node));
+        let Some(best) = wanted.iter().position(|codec| passed.contains(codec)) else {
+            continue;
+        };
+        usable.push((best, node.clone(), passed));
+        if best == 0 {
+            break;
+        }
+    }
+    let (_, node, passed) = usable.into_iter().min_by_key(|(best, ..)| *best)?;
+    Some((node, passed))
+}
+
+/// Tests the codecs of one backend at the same time and returns those that work.
+fn test_codecs(
+    ffmpeg: &Path,
+    backend: Backend,
+    wanted: &[Codec],
+    device: Option<&Path>,
+) -> Vec<Codec> {
+    let works = |codec| test_encode(ffmpeg, backend, codec, device).is_ok();
+    let mut results = at_once(wanted, |&codec| works(codec));
+    // Some drivers limit the number of sessions, so a test may have failed only because another
+    // one was running. When all failed, none of them held a session.
+    if results.contains(&true) {
+        for (passed, &codec) in results.iter_mut().zip(wanted) {
+            *passed = *passed || works(codec);
+        }
+    }
+    let results = wanted.iter().zip(results);
+    results
+        .filter_map(|(&codec, passed)| passed.then_some(codec))
+        .collect()
+}
+
+/// One thread per item; only for the handful of probes of one backend.
+fn at_once<T: Sync>(items: &[T], test: impl Fn(&T) -> bool + Sync) -> Vec<bool> {
+    let test = &test;
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = items
+            .iter()
+            .map(|item| scope.spawn(move || test(item)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
+fn select_decoder(
+    ffmpeg: &Path,
+    candidates: &[Backend],
+    nodes: &[PathBuf],
+    sample: &Path,
+    found: &mut Detected,
+) {
     let encoders = [found.hardware.h264, found.hardware.hevc, found.hardware.av1];
-    if candidates.is_empty() || (os == "linux" && nodes.is_empty() && encoders == [None; 3]) {
-        return;
-    }
-    let Ok(dir) = tempfile::tempdir() else {
-        return;
-    };
-    let sample = dir.path().join("sample.mp4");
-    if let Err(error) = write_sample(ffmpeg, &sample, found) {
-        log::warn!("Hardware decoding not tested: {error}");
-        return;
-    }
     for &backend in candidates {
+        let encodes = encoders.contains(&Some(backend));
         // D3D11 works on any vendor's GPU, so only name AMD when its encoder is there too.
-        if backend == Backend::Amf && !encoders.contains(&Some(Backend::Amf)) {
+        if backend == Backend::Amf && !encodes {
             continue;
         }
         if backend != Backend::Vaapi {
-            if test_decode(ffmpeg, backend, &sample, None).is_ok() {
+            if test_decode(ffmpeg, backend, sample, None, encodes) {
                 found.hardware.decode = Some(backend);
                 return;
             }
@@ -359,7 +454,7 @@ fn select_decoder(ffmpeg: &Path, os: &str, nodes: &[PathBuf], found: &mut Detect
             .as_ref()
             .map_or(nodes, std::slice::from_ref)
             .iter()
-            .find(|node| test_decode(ffmpeg, backend, &sample, Some(node)).is_ok());
+            .find(|node| test_decode(ffmpeg, backend, sample, Some(node), encodes));
         if let Some(node) = usable {
             found.vaapi_device = Some(node.clone());
             found.hardware.decode = Some(backend);
@@ -412,44 +507,68 @@ fn test_encode(ffmpeg: &Path, backend: Backend, codec: Codec, device: Option<&Pa
 }
 
 /// Any H.264 encoder will do; the sample only exists to be decoded.
-fn write_sample(ffmpeg: &Path, output: &Path, found: &Detected) -> Result<()> {
-    let mut software = strings(&TEST_SOURCE);
-    software.extend(strings(&["-c:v", "libx264", "-pix_fmt", "yuv420p"]));
-    software.push(output.into());
-    test(ffmpeg, "Software H.264", &software).or_else(|error| {
-        let Some(backend) = found.hardware.h264 else {
-            return Err(error);
-        };
-        let mut args = test_encode_args(backend, Codec::H264, found.vaapi_device.as_deref());
-        args.push(output.into());
-        test(ffmpeg, "Decoder sample", &args)
-    })
+fn write_software_sample(ffmpeg: &Path, output: &Path) -> Result<()> {
+    let mut args = strings(&TEST_SOURCE);
+    args.extend(strings(&["-c:v", "libx264", "-pix_fmt", "yuv420p"]));
+    args.push(output.into());
+    test(ffmpeg, "Software H.264", &args)
 }
 
-/// Demands frames in GPU memory. With plain `-hwaccel` FFmpeg quietly decodes in software when
-/// the driver refuses, and the test would prove nothing.
+/// For builds without libx264. `error` says why the software encode failed.
+fn write_hardware_sample(
+    ffmpeg: &Path,
+    output: &Path,
+    found: &Detected,
+    error: crate::Error,
+) -> Result<()> {
+    let Some(backend) = found.hardware.h264 else {
+        return Err(error);
+    };
+    let mut args = test_encode_args(backend, Codec::H264, found.vaapi_device.as_deref());
+    args.push(output.into());
+    test(ffmpeg, "Decoder sample", &args)
+}
+
+/// Both tests must pass. `likely` runs them at the same time, which wastes one if the first fails.
 fn test_decode(
     ffmpeg: &Path,
     backend: Backend,
     sample: &Path,
     device: Option<&Path>,
-) -> Result<()> {
+    likely: bool,
+) -> bool {
     let (method, format) = decode_method(backend);
-    let mut args = strings(&["-xerror", "-hwaccel", method]);
-    args.extend(strings(&["-hwaccel_output_format", format]));
+    // Demands frames in GPU memory. With plain `-hwaccel` FFmpeg quietly decodes in software when
+    // the driver refuses, and the test would prove nothing.
+    let mut memory = strings(&["-xerror", "-hwaccel", method]);
+    memory.extend(strings(&["-hwaccel_output_format", format]));
     if let Some(device) = device {
-        args.extend(["-hwaccel_device".into(), device.into()]);
+        memory.extend(["-hwaccel_device".into(), device.into()]);
     }
-    args.extend(["-i".into(), sample.into()]);
-    args.extend(strings(&["-vf", "hwdownload,format=nv12"]));
-    args.extend(strings(&["-f", "null", "-"]));
-    test(ffmpeg, &format!("{method} decoding"), &args)?;
+    memory.extend(["-i".into(), sample.into()]);
+    memory.extend(strings(&["-vf", "hwdownload,format=nv12"]));
+    memory.extend(strings(&["-f", "null", "-"]));
     // The arguments used for exports must work as well.
-    let mut args = strings(&["-xerror"]);
-    args.extend(decode_args(backend, device));
-    args.extend(["-i".into(), sample.into()]);
-    args.extend(strings(&["-f", "null", "-"]));
-    test(ffmpeg, &format!("{method} export decoding"), &args)
+    let mut export = strings(&["-xerror"]);
+    export.extend(decode_args(backend, device));
+    export.extend(["-i".into(), sample.into()]);
+    export.extend(strings(&["-f", "null", "-"]));
+
+    let tests = [
+        (format!("{method} decoding"), memory),
+        (format!("{method} export decoding"), export),
+    ];
+    let works = |(what, args): &(String, Vec<OsString>)| test(ffmpeg, what, args).is_ok();
+    if !likely {
+        return tests.iter().all(works);
+    }
+    let results = at_once(&tests, works);
+    // As with encoders, a failure next to a success may only be a session limit.
+    results.contains(&true)
+        && tests
+            .iter()
+            .zip(results)
+            .all(|(test, passed)| passed || works(test))
 }
 
 /// For tests and diagnostics: whether the error is about the arguments, not the machine.
@@ -649,7 +768,7 @@ cd '{0}'
 esac"#,
         );
         let nodes = ["/dev/dri/renderD128", "/dev/dri/renderD129"].map(PathBuf::from);
-        let found = detect_with(&script, "linux", &nodes);
+        let found = detect_with(&script, "linux", "x86_64", &nodes);
         assert_eq!(
             found.hardware,
             Hardware {
@@ -661,9 +780,27 @@ esac"#,
         );
         assert_eq!(found.vaapi_device, Some(nodes[1].clone()));
         assert_eq!(
-            detect_with(&script, "windows", &[]).hardware,
+            detect_with(&script, "windows", "x86_64", &[]).hardware,
             Hardware::default()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefers_the_node_with_the_most_important_codec() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_ffmpeg(
+            dir.path(),
+            r#"case "$*" in
+  *libx264*|*renderD128*hevc_vaapi*|*renderD129*h264_vaapi*) ;;
+  *) exit 1;;
+esac"#,
+        );
+        let nodes = ["/dev/dri/renderD128", "/dev/dri/renderD129"].map(PathBuf::from);
+        let found = detect_with(&script, "linux", "x86_64", &nodes);
+        assert_eq!(found.hardware.h264, Some(Backend::Vaapi));
+        assert_eq!(found.hardware.hevc, None);
+        assert_eq!(found.vaapi_device, Some(nodes[1].clone()));
     }
 
     #[cfg(unix)]
@@ -671,10 +808,54 @@ esac"#,
     fn skips_backends_without_a_render_node() {
         let dir = tempfile::tempdir().unwrap();
         let script = fake_ffmpeg(dir.path(), "exit 1");
-        let found = detect_with(&script, "linux", &[]);
+        let found = detect_with(&script, "linux", "x86_64", &[]);
         assert_eq!(found.hardware, Hardware::default());
         let log = log(dir.path());
         assert_eq!(log.lines().count(), 3, "{log}");
         assert!(log.lines().all(|line| line.contains("_nvenc")), "{log}");
+    }
+
+    /// `mkdir` is atomic, so only one hardware test can run at any moment.
+    #[cfg(unix)]
+    #[test]
+    fn session_limits_do_not_hide_an_encoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_ffmpeg(
+            dir.path(),
+            r#"case "$*" in *libx264*) exit;; esac
+mkdir session || exit 1
+sleep 0.1
+rmdir session"#,
+        );
+        for (os, arch, backend) in [
+            ("macos", "aarch64", Backend::VideoToolbox),
+            ("windows", "x86_64", Backend::Nvenc),
+        ] {
+            assert_eq!(
+                detect_with(&script, os, arch, &[]).hardware,
+                Hardware {
+                    h264: Some(backend),
+                    hevc: Some(backend),
+                    av1: Some(backend),
+                    decode: Some(backend),
+                }
+            );
+        }
+    }
+
+    /// The driver may work in FFmpeg's test but not with the arguments used for exports.
+    #[cfg(unix)]
+    #[test]
+    fn decoding_needs_both_tests() {
+        for broken in ["*hwdownload*", "*'-hwaccel videotoolbox -i'*"] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = fake_ffmpeg(
+                dir.path(),
+                &format!(r#"case "$*" in {broken}) exit 1;; esac"#),
+            );
+            let found = detect_with(&script, "macos", "aarch64", &[]);
+            assert_eq!(found.hardware.h264, Some(Backend::VideoToolbox));
+            assert_eq!(found.hardware.decode, None, "{broken}");
+        }
     }
 }
