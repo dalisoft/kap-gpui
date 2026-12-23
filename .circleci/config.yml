@@ -152,6 +152,10 @@ commands:
           command: |
             export KAP_CACHE_DIR="$PWD/target/kap-tools"
             echo "export KAP_CACHE_DIR='$KAP_CACHE_DIR'" >>"$BASH_ENV"
+            # Before the long build, make sure that its result will arrive in the folder that is cached.
+            mkdir -p target/kap-tools
+            << parameters.shell >> -c 'echo "The cache is $KAP_CACHE_DIR in $PWD"; touch "$KAP_CACHE_DIR/test"'
+            rm target/kap-tools/test
             << parameters.shell >> scripts/fetch-tools.sh target/tools/<< parameters.arch >> "" << parameters.arch >>
   check:
     parameters:
@@ -300,8 +304,9 @@ jobs:
       - set-up:
           exe: .exe
           cache: build-windows
-          # Its profile changes the folder, so go back to the project before running the script.
-          shell: MSYSTEM=UCRT64 /c/tools/msys64/usr/bin/bash.exe -lc 'cd "$0" && exec bash "$@"' "$PWD"
+          # Its profile changes the folder, so go back to the project before running the script. The
+          # cache folder has to be set in here, as the one from outside doesn't arrive.
+          shell: MSYSTEM=UCRT64 /c/tools/msys64/usr/bin/bash.exe -lc 'cd "$0" && unset BASH_ENV && export KAP_CACHE_DIR=target/kap-tools && exec bash "$@"' "$PWD"
           packages: |
             choco install msys2 -y --no-progress
             MSYSTEM=UCRT64 /c/tools/msys64/usr/bin/bash.exe -lc 'pacman -S --needed --noconfirm \
