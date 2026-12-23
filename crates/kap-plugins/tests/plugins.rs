@@ -675,6 +675,8 @@ fn node_basics() {
         assert.strictEqual(buffer.write('zz', 4, 'latin1'), 2);
         assert.strictEqual(buffer.toString('utf8', 1, 6), 'abczz');
         assert.strictEqual(new TextDecoder().decode(new TextEncoder().encode('€')), '€');
+        assert.strictEqual(new TextDecoder().decode(new TextEncoder().encode('a\ud83d')), 'a\ufffd');
+        assert.strictEqual(Buffer.from('\ud83d').toString('hex'), 'efbfbd');
         const decoder = new TextDecoder();
         assert.strictEqual(decoder.decode(new Uint8Array([0xE2, 0x82]), {stream: true}) + decoder.decode(new Uint8Array([0xAC])), '€');
         assert.strictEqual(atob(btoa('hi')), 'hi');
@@ -700,6 +702,12 @@ fn node_basics() {
         assert.match(crypto.randomUUID(), /^[\da-f]{8}-[\da-f]{4}-4/);
         const zlib = require('zlib');
         assert.strictEqual(zlib.gunzipSync(zlib.gzipSync('zip')).toString(), 'zip');
+        assert.strictEqual(zlib.gunzipSync(zlib.gzipSync('zip'), {maxOutputLength: 3}).toString(), 'zip');
+        assert.throws(() => zlib.gunzipSync(zlib.gzipSync('zip'), {maxOutputLength: 2}), {code: 'ERR_BUFFER_TOO_LARGE'});
+        // 300 MB of zeros in under 1 MB, as separate members so that making it is quick.
+        const zeros = zlib.gzipSync(Buffer.alloc(10 * 1024 * 1024));
+        const bomb = Buffer.concat(Array(30).fill(zeros));
+        assert.throws(() => zlib.unzipSync(bomb), {code: 'ERR_BUFFER_TOO_LARGE'});
 
         // Files
         const fs = require('fs');

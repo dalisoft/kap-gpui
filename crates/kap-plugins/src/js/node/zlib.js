@@ -3,9 +3,13 @@ const {native} = kap;
 const {Transform} = require('stream');
 
 const bytes = value => typeof value === 'string' ? Buffer.from(value) : value instanceof ArrayBuffer ? new Uint8Array(value) : value;
+// Node allows 4 GiB, but Kap would hold all of it in memory. Uploads and API responses need far less.
+const MAX_OUTPUT = 256 * 1024 * 1024;
 const run = (operation, data, options) => {
-  const level = options && options.level >= 0 ? options.level : 6;
-  const result = native.zlib(operation, bytes(data), level);
+  const {level, maxOutputLength} = options || {};
+  // Compressing can't grow data much.
+  const limit = maxOutputLength >= 0 ? maxOutputLength : /gzip|deflate/.test(operation) ? Infinity : MAX_OUTPUT;
+  const result = native.zlib(operation, bytes(data), level >= 0 ? level : 6, limit);
   return Buffer.from(result.buffer, result.byteOffset, result.byteLength);
 };
 

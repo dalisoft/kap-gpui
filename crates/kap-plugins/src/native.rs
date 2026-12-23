@@ -219,30 +219,34 @@ fn pbkdf2(name: &str, password: &[u8], salt: &[u8], rounds: u32, length: usize) 
     Some(output)
 }
 
-fn zlib(operation: &str, data: &[u8], level: u32) -> io::Result<Vec<u8>> {
+/// Fails with `FileTooLarge` instead of producing more than `limit` bytes: a few kilobytes can unpack
+/// to gigabytes, which the memory limit of the JavaScript heap doesn't cover.
+fn zlib(operation: &str, data: &[u8], level: u32, limit: u64) -> io::Result<Vec<u8>> {
     use flate2::{Compression, read};
     let level = Compression::new(level.min(9));
-    let mut output = Vec::new();
     // Whether a "deflate" body has its zlib header varies between servers.
     let is_zlib = |data: &[u8]| {
         data.len() > 1
             && data[0] & 0x0f == 8
             && (u16::from(data[0]) << 8 | u16::from(data[1])) % 31 == 0
     };
-    match operation {
-        "gzip" => read::GzEncoder::new(data, level).read_to_end(&mut output)?,
-        "deflate" => read::ZlibEncoder::new(data, level).read_to_end(&mut output)?,
-        "deflateRaw" => read::DeflateEncoder::new(data, level).read_to_end(&mut output)?,
-        "gunzip" => read::MultiGzDecoder::new(data).read_to_end(&mut output)?,
-        "inflate" => read::ZlibDecoder::new(data).read_to_end(&mut output)?,
-        "inflateRaw" => read::DeflateDecoder::new(data).read_to_end(&mut output)?,
-        "unzip" if data.starts_with(&[0x1f, 0x8b]) => {
-            read::MultiGzDecoder::new(data).read_to_end(&mut output)?
-        }
-        "unzip" if is_zlib(data) => read::ZlibDecoder::new(data).read_to_end(&mut output)?,
-        "unzip" => read::DeflateDecoder::new(data).read_to_end(&mut output)?,
+    let mut reader: Box<dyn Read + '_> = match operation {
+        "gzip" => Box::new(read::GzEncoder::new(data, level)),
+        "deflate" => Box::new(read::ZlibEncoder::new(data, level)),
+        "deflateRaw" => Box::new(read::DeflateEncoder::new(data, level)),
+        "gunzip" => Box::new(read::MultiGzDecoder::new(data)),
+        "inflate" => Box::new(read::ZlibDecoder::new(data)),
+        "inflateRaw" => Box::new(read::DeflateDecoder::new(data)),
+        "unzip" if data.starts_with(&[0x1f, 0x8b]) => Box::new(read::MultiGzDecoder::new(data)),
+        "unzip" if is_zlib(data) => Box::new(read::ZlibDecoder::new(data)),
+        "unzip" => Box::new(read::DeflateDecoder::new(data)),
         _ => return Err(io::Error::other("unknown operation")),
     };
+    let mut output = Vec::new();
+    reader.by_ref().take(limit).read_to_end(&mut output)?;
+    if output.len() as u64 == limit && reader.read(&mut [0])? > 0 {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
     Ok(output)
 }
 
@@ -646,16 +650,20 @@ pub fn create<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> Result<Object<'js>> {
     define!("zlib", |ctx: Ctx<'js>,
                      operation: String,
                      bytes: Bytes<'js>,
-                     level: u32| {
-        match zlib(&operation, &copy(&bytes), level) {
+                     level: u32,
+                     limit: f64| {
+        match zlib(&operation, &copy(&bytes), level, limit as u64) {
             Ok(output) => TypedArray::<u8>::new(ctx, output),
             Err(error) => {
-                let code = if error.kind() == io::ErrorKind::UnexpectedEof {
-                    "Z_BUF_ERROR"
-                } else {
-                    "Z_DATA_ERROR"
+                let (code, message) = match error.kind() {
+                    io::ErrorKind::UnexpectedEof => ("Z_BUF_ERROR", error.to_string()),
+                    io::ErrorKind::FileTooLarge => (
+                        "ERR_BUFFER_TOO_LARGE",
+                        format!("Cannot create a Buffer larger than {limit} bytes"),
+                    ),
+                    _ => ("Z_DATA_ERROR", error.to_string()),
                 };
-                Err(throw(&ctx, &error.to_string(), &[("code", code)]))
+                Err(throw(&ctx, &message, &[("code", code)]))
             }
         }
     });

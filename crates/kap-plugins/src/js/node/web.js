@@ -5,12 +5,12 @@ const {Buffer, atob, btoa} = require('buffer');
 
 class TextEncoder {
   get encoding() { return 'utf-8'; }
-  encode(text = '') { return native.utf8Encode(String(text)); }
+  encode(text = '') { return native.utf8Encode(String(text).toWellFormed()); }
   encodeInto(text, target) {
     let read = 0;
     let written = 0;
     for (const character of String(text)) {
-      const bytes = native.utf8Encode(character);
+      const bytes = native.utf8Encode(character.toWellFormed());
       if (written + bytes.length > target.length) break;
       target.set(bytes, written);
       written += bytes.length;

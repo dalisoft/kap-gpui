@@ -20,7 +20,8 @@ const toLatin1 = bytes => native.decode('utf-16le', new Uint8Array(new Uint16Arr
 const decoders = {
   latin1: fromLatin1,
   binary: fromLatin1,
-  utf8: text => native.utf8Encode(text),
+  // Half a surrogate pair becomes U+FFFD, as in Node.
+  utf8: text => native.utf8Encode(text.toWellFormed()),
   base64: text => native.base64Decode(text),
   base64url: text => native.base64Decode(text),
   hex: text => native.hexDecode(text)
