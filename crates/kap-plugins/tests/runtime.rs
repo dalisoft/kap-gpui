@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use kap_core::{CancelToken, CaptureOptions};
+use kap_core::CaptureOptions;
 use kap_plugins::RecordHook;
 use std::{fs, time::Duration};
 
@@ -244,7 +244,7 @@ fn unread_child_output_does_not_outlive_the_plugin() {
             "require('child_process').spawn('sh', ['-c', 'head -c 20000000 /dev/zero; echo x > \"$0\"', '{}']).unref();",
             marker.display()
         ),
-        CancelToken::new(),
+        kap_core::CancelToken::new(),
     );
     result.unwrap();
     // The child goes on once the plugin is gone.
