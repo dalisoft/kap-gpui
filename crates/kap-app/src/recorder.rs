@@ -553,9 +553,9 @@ fn remember(file: PathBuf, cx: &mut App) -> (PathBuf, Option<String>) {
             log::error!("Could not add the recording to the history: {error}");
         }
         cx.notify();
-        // The history names recordings no plugin named.
+        // The history names recordings no plugin named. The newest comes first.
         let named = history
-            .recordings()
+            .recent(1)
             .into_iter()
             .find(|recording| recording.file == file)
             .map(|recording| recording.name);
