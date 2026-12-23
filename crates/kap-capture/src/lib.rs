@@ -94,6 +94,22 @@ pub fn windows() -> Result<Vec<WindowInfo>> {
 pub fn audio_inputs() -> Result<Vec<AudioInput>> {
     platform::audio_inputs()
 }
+/// Saves what a recording left behind when Kap or the computer crashed, given the `output` it was
+/// started with. Returns whether `output` was made; `false` means that there was nothing to do.
+///
+/// Call it at launch, before anything is recorded. It blocks while it copies the video. Nothing
+/// is encoded again, and at most about the last second is missing. macOS records into `output`
+/// directly, so there is never anything to do.
+pub fn recover(output: &std::path::Path) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    let recovered = {
+        let _ = output;
+        Ok(false)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let recovered = child::recover(output, &kap_core::ffmpeg::ffmpeg_path()?);
+    recovered
+}
 /// Blocks until the first frame is being recorded.
 pub fn start(options: CaptureOptions) -> Result<Box<dyn Recording>> {
     platform::start(options)

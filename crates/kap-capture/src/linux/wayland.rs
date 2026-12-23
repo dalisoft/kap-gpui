@@ -381,8 +381,12 @@ fn record_args(
         "!",
         "mp4mux",
         "name=mux",
+        // As for ffmpeg: a playable piece every second, and a normal MP4 at the end.
+        "fragment-duration=1000",
+        "fragment-mode=first-moov-then-finalise",
         "!",
         "filesink",
+        "buffer-mode=unbuffered",
     ]));
     args.push(location_property(output));
     if let Some(device) = audio_input {

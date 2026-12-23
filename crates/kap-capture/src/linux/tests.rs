@@ -398,6 +398,73 @@ fn x11_reports_a_killed_recorder_once_and_cleans_up() {
 
 #[test]
 #[ignore = "needs an X server"]
+fn x11_saves_what_a_killed_recorder_wrote() {
+    let _animation = Animation::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut recording = record(options(&dir));
+    sleep(1.0);
+    recording.pause().unwrap();
+    recording.resume().unwrap();
+    sleep(3.5);
+    unsafe { libc::kill(recorder_pids(dir.path())[0], libc::SIGKILL) };
+    sleep(0.3);
+    assert!(recording.take_failure().is_some());
+    let duration = probe(&recording.stop().unwrap()).duration;
+    assert!((2.9..5.0).contains(&duration), "{duration}");
+    assert_only_output(&dir);
+}
+
+#[test]
+#[ignore = "needs an X server"]
+fn x11_recovers_a_recording_after_kap_was_killed() {
+    const DIR: &str = "KAP_TEST_CRASH_DIR";
+    if let Some(dir) = std::env::var_os(DIR) {
+        // The part that plays Kap, in a process of its own.
+        let mut options = options(&tempfile::tempdir().unwrap());
+        options.output = PathBuf::from(&dir).join("it's a recording.mp4");
+        let mut recording = record(options);
+        sleep(1.5);
+        recording.pause().unwrap();
+        recording.resume().unwrap();
+        std::fs::write(PathBuf::from(dir).join("resumed"), "").unwrap();
+        sleep(60.0);
+        return;
+    }
+    let _animation = Animation::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut kap = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "platform::tests::x11_recovers_a_recording_after_kap_was_killed",
+        ])
+        .env(DIR, dir.path())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let resumed = dir.path().join("resumed");
+    while !resumed.exists() {
+        assert!(Instant::now() < deadline);
+        sleep(0.05);
+    }
+    sleep(3.5);
+    kap.kill().unwrap();
+    kap.wait().unwrap();
+    sleep(0.3);
+    std::fs::remove_file(resumed).unwrap();
+
+    let output = dir.path().join("it's a recording.mp4");
+    assert!(!output.exists());
+    assert!(crate::child::recover(&output, &ffmpeg()).unwrap());
+    let probe = probe(&output);
+    assert!((3.9..6.0).contains(&probe.duration), "{}", probe.duration);
+    assert_eq!(probe.frames, (probe.duration * 30.0).round() as u32);
+    assert_only_output(&dir);
+    assert!(!crate::child::recover(&output, &ffmpeg()).unwrap());
+}
+
+#[test]
+#[ignore = "needs an X server"]
 fn x11_start_failure_has_the_reason_and_cleans_up() {
     let dir = tempfile::tempdir().unwrap();
     let mut broken = options(&dir);

@@ -1,13 +1,14 @@
 //! Recording through a child process (ffmpeg or gst-launch), shared by Linux and Windows.
 //!
 //! Every stretch between pauses is one MP4 segment made with the same encoder settings, so
-//! `stop` can join them without encoding again.
+//! `stop` can join them without encoding again. Segments stay playable up to about the last
+//! second when their recorder or Kap is killed, and `recover` finds them by the output's name.
 
 use crate::Recording;
 use kap_core::{Error, Rect, Result};
 use std::{
     collections::VecDeque,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio},
@@ -21,6 +22,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(20);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(15);
 const STDERR_LINES: usize = 20;
+/// The folder with the segments is this plus the name of the output, next to it.
+const FOLDER: &str = ".kap-recording-";
 
 /// Area to record in physical pixels, with the even sizes that yuv420p needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +122,14 @@ pub(crate) fn ffmpeg_output_args(fps: u32, audio: bool, output: &Path) -> Vec<Os
         "cfr",
         "-r",
         &fps,
+        // Writes a complete piece every second, so that a crash leaves a playable file, and turns
+        // it into a normal MP4 at the end. Without `delay_moov` the sound's start is not trimmed.
+        "-movflags",
+        "+hybrid_fragmented+delay_moov",
+        "-frag_duration",
+        "1000000",
+        "-flush_packets",
+        "1",
         "-f",
         "mp4",
     ]));
@@ -132,6 +143,9 @@ fn concat_args(list: &Path, output: &Path) -> Vec<OsString> {
         "-loglevel",
         "error",
         "-y",
+        // The packet that a crash cut off.
+        "-fflags",
+        "+discardcorrupt",
         "-f",
         "concat",
         "-safe",
@@ -145,9 +159,10 @@ fn concat_args(list: &Path, output: &Path) -> Vec<OsString> {
 }
 
 /// Names are relative to the list file, so paths never need escaping.
-fn concat_list(count: usize) -> String {
-    (0..count)
-        .map(|index| format!("file '{}'\n", segment_name(index)))
+fn concat_list(segments: &[usize]) -> String {
+    segments
+        .iter()
+        .map(|index| format!("file '{}'\n", segment_name(*index)))
         .collect()
 }
 
@@ -497,17 +512,17 @@ pub(crate) struct SegmentedRecording {
 
 impl SegmentedRecording {
     pub fn start(source: Box<dyn Source>, ffmpeg: PathBuf, output: PathBuf) -> Result<Self> {
-        let parent = match output.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
+        let parent = folder_of(&output);
+        let create = |name: &OsStr, random: usize| {
+            let mut builder = tempfile::Builder::new();
+            // Folders like /var/tmp are open to every user of the computer; recordings are not.
+            #[cfg(unix)]
+            builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+            builder.prefix(name).rand_bytes(random).tempdir_in(parent)
         };
-        let mut builder = tempfile::Builder::new();
-        // Folders like /var/tmp are open to every user of the computer; recordings are not.
-        #[cfg(unix)]
-        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-        let segments = builder
-            .prefix(".kap-recording-")
-            .tempdir_in(parent)
+        // When the name is taken or too long, recording matters more than recovering it later.
+        let segments = create(&segments_name(&output), 0)
+            .or_else(|_| create(FOLDER.as_ref(), 6))
             .map_err(|source| Error::File {
                 path: parent.to_owned(),
                 source,
@@ -556,8 +571,8 @@ impl SegmentedRecording {
         }
         match std::mem::replace(&mut self.state, State::Paused) {
             State::Recording(child) => child.finish().inspect_err(|_| {
-                self.segments = None;
                 self.state = State::Ended(None);
+                self.drop_unplayable();
             }),
             _ => Ok(()),
         }
@@ -569,14 +584,31 @@ impl SegmentedRecording {
             && let Some(status) = child.try_wait()?
         {
             let error = child.error(status);
-            // After a clean exit, such as the desktop ending screen sharing, the segment is
-            // complete and `stop` can still save it.
-            if !status.success() {
-                self.segments = None;
-            }
             self.state = State::Ended(Some(error));
+            // After a clean exit, such as the desktop ending screen sharing, the segment is
+            // complete.
+            if !status.success() {
+                self.drop_unplayable();
+            }
         }
         Ok(())
+    }
+
+    /// After the last segment broke: `stop` still saves what can be played.
+    fn drop_unplayable(&mut self) {
+        let Some(last) = self.count.checked_sub(1) else {
+            return;
+        };
+        let Ok(path) = self.segments_dir().map(|dir| dir.join(segment_name(last))) else {
+            return;
+        };
+        if !is_playable(&self.ffmpeg, &path).unwrap_or(false) {
+            let _ = std::fs::remove_file(path);
+            self.count = last;
+        }
+        if self.count == 0 {
+            self.segments = None;
+        }
     }
 
     fn save(&self) -> Result<()> {
@@ -588,23 +620,121 @@ impl SegmentedRecording {
         let finished = if self.count == 1 && is_mp4 {
             dir.join(segment_name(0))
         } else {
-            let list = dir.join("segments.txt");
-            std::fs::write(&list, concat_list(self.count))?;
-            let mut joined = dir.join("joined");
-            joined.set_extension(self.output.extension().unwrap_or("mp4".as_ref()));
-            run(&self.ffmpeg, &concat_args(&list, &joined))?;
-            joined
+            let segments: Vec<_> = (0..self.count).collect();
+            join(&self.ffmpeg, dir, &segments, &self.output)?
         };
-        #[cfg(unix)]
-        std::fs::set_permissions(
-            &finished,
-            std::os::unix::fs::PermissionsExt::from_mode(0o600),
-        )?;
-        std::fs::rename(finished, &self.output).map_err(|source| Error::File {
-            path: self.output.clone(),
-            source,
-        })
+        publish(&finished, &self.output)
     }
+}
+
+fn folder_of(output: &Path) -> &Path {
+    match output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Names the folder with the segments of `output`.
+fn segments_name(output: &Path) -> OsString {
+    let mut name = OsString::from(FOLDER);
+    name.push(output.file_name().unwrap_or_default());
+    name
+}
+
+/// Joins segments into a file next to them, of the kind that `output` asks for.
+fn join(ffmpeg: &Path, dir: &Path, segments: &[usize], output: &Path) -> Result<PathBuf> {
+    let list = dir.join("segments.txt");
+    std::fs::write(&list, concat_list(segments))?;
+    let mut joined = dir.join("joined");
+    joined.set_extension(output.extension().unwrap_or("mp4".as_ref()));
+    run(ffmpeg, &concat_args(&list, &joined))?;
+    Ok(joined)
+}
+
+/// Gives a complete file its final name.
+fn publish(finished: &Path, output: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        finished,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )?;
+    std::fs::rename(finished, output).map_err(|source| Error::File {
+        path: output.to_owned(),
+        source,
+    })
+}
+
+/// Whether ffmpeg finds a video frame in the file.
+fn is_playable(ffmpeg: &Path, file: &Path) -> Result<bool> {
+    let mut arguments = args(["-nostdin", "-v", "error", "-i"]);
+    arguments.push(file.into());
+    arguments.extend(args([
+        "-map",
+        "0:v:0",
+        "-c",
+        "copy",
+        "-frames:v",
+        "1",
+        "-f",
+        "framecrc",
+        "-",
+    ]));
+    match run(ffmpeg, &arguments) {
+        // One line for each frame after comments.
+        Ok(frames) => Ok(frames
+            .split(|byte| *byte == b'\n')
+            .any(|line| !line.is_empty() && !line.starts_with(b"#"))),
+        Err(Error::Process { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether only this user can have put something in the folder. Never follows a link.
+fn is_own_folder(path: &Path) -> bool {
+    let Ok(folder) = path.symlink_metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: it has no preconditions and can't fail.
+        let user = unsafe { libc::geteuid() };
+        if folder.uid() != user || folder.mode() & 0o077 != 0 {
+            return false;
+        }
+    }
+    folder.is_dir()
+}
+
+/// See `kap_capture::recover`.
+pub(crate) fn recover(output: &Path, ffmpeg: &Path) -> Result<bool> {
+    let dir = folder_of(output).join(segments_name(output));
+    // The output appears only once it is complete, so there is nothing to add to an existing one.
+    if output.file_name().is_none() || output.symlink_metadata().is_ok() || !is_own_folder(&dir) {
+        return Ok(false);
+    }
+    let is_file = |index: &usize| {
+        let segment = dir.join(segment_name(*index)).symlink_metadata();
+        segment.is_ok_and(|segment| segment.is_file())
+    };
+    let mut segments = Vec::new();
+    for index in (0..).take_while(is_file) {
+        if is_playable(ffmpeg, &dir.join(segment_name(index)))? {
+            segments.push(index);
+        }
+    }
+    if segments.is_empty() {
+        // Kept, in case the fault is ffmpeg's.
+        return Err(Error::other(format!(
+            "nothing in {} can be played",
+            dir.display()
+        )));
+    }
+    publish(&join(ffmpeg, &dir, &segments, output)?, output)?;
+    if let Err(error) = std::fs::remove_dir_all(&dir) {
+        log::warn!("could not remove {}: {error}", dir.display());
+    }
+    Ok(true)
 }
 
 impl Recording for SegmentedRecording {
@@ -644,9 +774,20 @@ impl Recording for SegmentedRecording {
                     .unwrap_or_else(|| Error::other("the recording ended unexpectedly")));
             }
             State::Ended(_) => {}
-            _ => self.finish_segment()?,
+            _ => {
+                if let Err(error) = self.finish_segment() {
+                    if self.segments.is_none() {
+                        return Err(error);
+                    }
+                    log::warn!("The end of the recording may be missing: {error}");
+                }
+            }
         }
-        self.save()?;
+        if let Err(error) = self.save() {
+            // For `recover`, for example after making room on a full disk.
+            let _ = self.segments.take().map(TempDir::keep);
+            return Err(error);
+        }
         Ok(self.output.clone())
     }
 }
@@ -766,10 +907,65 @@ mod tests {
         assert!(error.contains("why"), "{error}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn recovers_only_from_a_private_folder_of_the_same_recording() {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("a.mp4");
+        // Succeeds only when it is asked to join, and then takes everything as playable.
+        let ffmpeg = dir.path().join("ffmpeg");
+        let script = "#!/bin/sh\nfor last; do :; done\n\
+                      if [ \"$last\" = - ]; then echo 0, 0; else echo joined >\"$last\"; fi\n";
+        std::fs::write(&ffmpeg, script).unwrap();
+        std::fs::set_permissions(&ffmpeg, PermissionsExt::from_mode(0o700)).unwrap();
+        let make = |name: &str, mode| {
+            let folder = dir.path().join(name);
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(mode).create(&folder).unwrap();
+            std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+            std::fs::write(folder.join(segment_name(0)), "x").unwrap();
+            folder
+        };
+
+        let other = make(".kap-recording-a.mp4x", 0o700);
+        assert!(!recover(&output, &ffmpeg).unwrap());
+        let folder = dir.path().join(".kap-recording-a.mp4");
+        symlink(&other, &folder).unwrap();
+        assert!(!recover(&output, &ffmpeg).unwrap());
+        std::fs::remove_file(&folder).unwrap();
+        make(".kap-recording-a.mp4", 0o755);
+        assert!(!recover(&output, &ffmpeg).unwrap());
+        assert!(!output.exists() && folder.exists() && other.exists());
+
+        std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o700)).unwrap();
+        std::fs::remove_file(folder.join(segment_name(0))).unwrap();
+        symlink(&ffmpeg, folder.join(segment_name(0))).unwrap();
+        assert!(recover(&output, &ffmpeg).is_err());
+        assert!(!output.exists() && folder.exists());
+
+        std::fs::remove_file(folder.join(segment_name(0))).unwrap();
+        std::fs::write(folder.join(segment_name(0)), "x").unwrap();
+        assert!(recover(&output, &ffmpeg).unwrap());
+        assert_eq!(std::fs::read(&output).unwrap(), b"joined\n");
+        assert_eq!(
+            output.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!folder.exists() && other.exists());
+
+        // A finished recording is never replaced.
+        let folder = make(".kap-recording-a.mp4", 0o700);
+        std::fs::write(&output, "finished").unwrap();
+        assert!(!recover(&output, &ffmpeg).unwrap());
+        assert_eq!(std::fs::read(&output).unwrap(), b"finished");
+        assert!(folder.exists());
+    }
+
     #[test]
     fn concat_lists_segments_in_order() {
         assert_eq!(
-            concat_list(2),
+            concat_list(&[0, 1]),
             "file 'segment-000.mp4'\nfile 'segment-001.mp4'\n"
         );
         let args = concat_args(Path::new("list"), Path::new("out"));
