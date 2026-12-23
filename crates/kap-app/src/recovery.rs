@@ -8,24 +8,25 @@ const TITLE: &str = "Kap didn’t shut down correctly.";
 /// Returns whether a crash left a recording, which is then checked in the background.
 pub fn check(cx: &mut App) -> bool {
     let history = AppState::global(cx).history.clone();
-    let left_over = history
-        .read(cx)
-        .active()
-        .is_some_and(|active| active.options.output.exists());
-    if !left_over {
-        // Only forgets an entry without a file, so this takes no time.
-        let recovery = history.update(cx, |history, _| history.recover());
-        return offer(recovery, cx);
-    }
-    // Decoding all of a long video takes a while, so it works on its own instance of the same
-    // file. Nothing may be recorded meanwhile, as when repairing.
+    let Some(active) = history.read(cx).active() else {
+        return false;
+    };
+    let output = active.options.output.clone();
+    // Joining the parts of a long video and decoding all of it takes a while, so it works on its
+    // own instance of the same file. Nothing may be recorded meanwhile, as when repairing.
     recorder::set_repairing(true, cx);
     let path = history.read(cx).path().to_path_buf();
     cx.spawn(async move |cx| {
-        let (recovery, checked) = cx
+        let (joined, recovery, checked) = cx
             .background_spawn(async move {
                 let mut history = History::load(path);
-                (history.recover(), history)
+                let joined = kap_capture::recover(&output);
+                // Without the file, the check would forget the recording while its parts remain.
+                let recovery = match joined {
+                    Ok(_) => history.recover(),
+                    Err(_) => Ok(Recovery::None),
+                };
+                (joined, recovery, history)
             })
             .await;
         cx.update(|cx| {
@@ -34,6 +35,13 @@ pub fn check(cx: &mut App) -> bool {
                 cx.notify();
             });
             recorder::set_repairing(false, cx);
+            if let Err(error) = joined {
+                dialog::error(
+                    "Kap could not restore the interrupted recording.",
+                    error.to_string(),
+                    cx,
+                );
+            }
             // As if there had been nothing to check, unless something else was opened.
             if !offer(recovery, cx) && !crate::launched_hidden() && cx.windows().is_empty() {
                 cropper::open(cx);
