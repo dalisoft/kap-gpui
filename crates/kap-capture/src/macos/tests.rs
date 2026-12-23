@@ -95,6 +95,15 @@ fn bit_rate_stays_in_range() {
     assert_eq!(bit_rate(7680, 4320, 60), 200_000_000);
 }
 
+#[test]
+fn frame_interval_is_a_tenth_shorter_than_a_frame() {
+    for (fps, milliseconds) in [(30, 30), (60, 15)] {
+        let interval = nanoseconds(minimum_frame_interval(fps));
+        assert_eq!(interval, milliseconds * MILLISECOND);
+    }
+    assert!(minimum_frame_interval(u32::MAX).timescale > 0);
+}
+
 // The tests below encode generated samples, stamped with made-up host times. Run them with
 // `cargo test -p kap-capture -- --ignored`.
 

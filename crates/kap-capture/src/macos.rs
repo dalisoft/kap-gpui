@@ -974,6 +974,12 @@ fn content_filter(
     }
 }
 
+/// A tenth shorter than a frame. With the exact length, a refresh that comes slightly early is
+/// skipped and leaves a gap of two frames.
+fn minimum_frame_interval(fps: u32) -> CMTime {
+    unsafe { CMTime::new(9, fps.saturating_mul(10).min(i32::MAX as u32) as i32) }
+}
+
 fn stream_configuration(
     options: &CaptureOptions,
     area: &PixelRect,
@@ -987,7 +993,7 @@ fn stream_configuration(
             CGPoint::new(area.x as f64 / scale, area.y as f64 / scale),
             CGSize::new(area.width as f64 / scale, area.height as f64 / scale),
         ));
-        config.setMinimumFrameInterval(CMTime::new(1, options.fps as i32));
+        config.setMinimumFrameInterval(minimum_frame_interval(options.fps));
         config.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
         config.setColorMatrix(kCVImageBufferYCbCrMatrix_ITU_R_709_2);
         config.setColorSpaceName(kCGColorSpaceSRGB);
