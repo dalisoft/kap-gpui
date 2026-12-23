@@ -76,7 +76,7 @@ fn open<V: Render + 'static>(
         window_min_size: Some(min_size),
         is_resizable: resizable,
         app_id: Some("kap".into()),
-        is_minimizable: kind == WindowKind::Normal,
+        is_minimizable: resizable,
         kind,
         ..Default::default()
     };

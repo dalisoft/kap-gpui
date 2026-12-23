@@ -192,7 +192,7 @@ impl General {
             });
         let label = match (&inputs, &selected) {
             (None, _) => "Looking…".to_owned(),
-            (Some(inputs), _) if inputs.is_empty() => "No input devices".to_owned(),
+            (Some(inputs), None) if inputs.is_empty() => "No input devices".to_owned(),
             (Some(_), None) => default.clone(),
             (Some(inputs), Some(id)) => inputs
                 .iter()
@@ -210,14 +210,13 @@ impl General {
                         });
                     })
             };
-            match &inputs {
-                Some(inputs) if !inputs.is_empty() => inputs
-                    .iter()
-                    .fold(menu.item(item(default.clone(), None)), |menu, input| {
-                        menu.item(item(input.name.clone(), Some(input.id.clone())))
-                    }),
-                _ => menu,
-            }
+            // Also without devices, to get back from one that is unplugged.
+            inputs
+                .iter()
+                .flatten()
+                .fold(menu.item(item(default.clone(), None)), |menu, input| {
+                    menu.item(item(input.name.clone(), Some(input.id.clone())))
+                })
         })
     }
 
