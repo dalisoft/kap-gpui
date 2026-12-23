@@ -110,6 +110,11 @@ pub(crate) fn ffmpeg_output_args(fps: u32, audio: bool, output: &Path) -> Vec<Os
         "zerolatency",
         "-crf",
         "12",
+        // After every pause of the grabber (there is always one while it starts) several frames
+        // arrive at once. By default ffmpeg keeps them until the picture is two frames late, and
+        // it stays that late. This drops them as soon as it is more than half a frame.
+        "-frame_drop_threshold",
+        "0.4",
         "-fps_mode",
         "cfr",
         "-r",
@@ -646,6 +651,9 @@ mod tests {
         let silent = ffmpeg_output_args(60, false, Path::new("out.mp4"));
         assert!(!silent.contains(&"-c:a".into()));
         assert!(silent.windows(2).any(|pair| pair == ["-r", "60"]));
+        // The option belongs to constant frame rates.
+        assert!(silent.windows(2).any(|pair| pair == ["-fps_mode", "cfr"]));
+        assert!(silent.contains(&"-frame_drop_threshold".into()));
         assert_eq!(silent.last().unwrap(), "out.mp4");
         let audio = ffmpeg_output_args(60, true, Path::new("out.mp4"));
         assert!(audio.windows(2).any(|pair| pair == ["-map", "1:a:0"]));
