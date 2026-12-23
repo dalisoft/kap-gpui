@@ -162,8 +162,11 @@ impl Overlay {
                         cx.notify();
                     }
                 }),
-                cx.observe(&settings, |_, _, cx| {
-                    cx.notify();
+                // Only the action bar shows settings.
+                cx.observe(&settings, |this, _, cx| {
+                    if this.active {
+                        cx.notify();
+                    }
                 }),
                 cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             ],
