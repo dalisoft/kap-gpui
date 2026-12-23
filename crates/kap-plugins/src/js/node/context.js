@@ -2,7 +2,7 @@
 // The objects plugins receive, as documented in docs/plugins.md.
 const {native, info, promised, listen, nativeError} = kap;
 const EventEmitter = require('events');
-const {isDeepStrictEqual} = require('util');
+const isDeepStrictEqual = (a, b) => require('util').isDeepStrictEqual(a, b);
 
 const requests = new Set();
 let conversions = [];
@@ -122,9 +122,15 @@ const cancelRequests = () => {
 
 const cancelError = () => Object.assign(new Error('Promise was canceled'), {name: 'CancelError', isCanceled: true});
 
+// Loads the HTTP modules on first use: many services never send anything.
+let request;
 const base = config => ({
   config,
-  request: trackedRequest(require('got')),
+  get request() {
+    request = request || trackedRequest(require('got'));
+    return request;
+  },
+  set request(value) { Object.defineProperty(this, 'request', {value, writable: true, enumerable: true, configurable: true}); },
   copyToClipboard: text => native.host('copy', String(text), ''),
   // Clicks aren't reported, so `action` never runs.
   notify: text => native.host('notify', info.prettyName, String(text)),

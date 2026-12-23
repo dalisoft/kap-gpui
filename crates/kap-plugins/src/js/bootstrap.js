@@ -145,6 +145,19 @@
     value, writable: true, configurable: true, enumerable: false
   });
 
+  // Parsing the modules behind the globals takes longer than most plugins run, so each loads on its
+  // first use.
+  const defineLazy = (name, load) => Object.defineProperty(global, name, {
+    configurable: true,
+    enumerable: false,
+    get() {
+      const value = load();
+      define(name, value);
+      return value;
+    },
+    set(value) { define(name, value); }
+  });
+
   define('global', global);
   define('setTimeout', (callback, delay, ...args) => new Timeout(callback, delay, args, false));
   define('setInterval', (callback, delay, ...args) => new Timeout(callback, delay, args, true));
@@ -263,10 +276,11 @@
   Object.setPrototypeOf(process, Object.create(EventEmitter.prototype));
   EventEmitter.call(process);
 
-  const {Buffer} = require('buffer');
-  define('Buffer', Buffer);
-  const web = require('web');
-  for (const name of Object.keys(web)) define(name, web[name]);
+  defineLazy('Buffer', () => require('buffer').Buffer);
+  for (const name of [
+    'TextEncoder', 'TextDecoder', 'Event', 'EventTarget', 'AbortController', 'AbortSignal',
+    'structuredClone', 'crypto', 'atob', 'btoa', 'performance', 'URL', 'URLSearchParams'
+  ]) defineLazy(name, () => require('web')[name]);
   const outputStream = level => {
     const {Writable} = require('stream');
     const stream = new Writable({
@@ -293,7 +307,7 @@
     const stream = new Readable({read() { this.push(null); }});
     return Object.assign(stream, {fd: 0, isTTY: false});
   });
-  define('console', require('console'));
+  defineLazy('console', () => require('console'));
 
   const modules = Object.create(null);
   let mainModule;
@@ -301,11 +315,20 @@
   // Export objects of ES modules lowered to CommonJS.
   const esModules = new WeakSet();
 
+  // `path.dirname` for the absolute file names used here, without loading `path`.
+  const isWindows = info.platform === 'win32';
+  const directoryOf = file => {
+    const end = Math.max(file.lastIndexOf('/'), isWindows ? file.lastIndexOf('\\') : -1);
+    if (end < 0) return '.';
+    // A root keeps its separator.
+    return file.slice(0, end === 0 || (isWindows && file[end - 1] === ':') ? end + 1 : end);
+  };
+
   class Module {
     constructor(filename, parent) {
       this.id = filename;
       this.filename = filename;
-      this.path = require('path').dirname(filename);
+      this.path = directoryOf(filename);
       this.exports = {};
       this.loaded = false;
       this.children = [];
@@ -455,7 +478,7 @@
     };
   };
 
-  define('babelHelpers', require('helpers'));
+  defineLazy('babelHelpers', () => require('helpers'));
 
   const context = require('context');
   return {
