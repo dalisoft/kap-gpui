@@ -23,7 +23,7 @@ use gpui::{
     canvas, deferred, div, point, prelude::*, px, rgb,
 };
 use gpui_component::{
-    ActiveTheme, h_flex,
+    ActiveTheme, Sizable as _, h_flex,
     input::{Input, InputEvent, InputState},
     native_menu::NativeMenu,
 };
@@ -754,6 +754,8 @@ impl Options {
         };
         let element = widgets::control(div().id(name))
             .relative()
+            .flex()
+            .items_center()
             .w(px(width))
             .map(|element| match field {
                 Field::Width => element.rounded_l(px(4.)),
@@ -773,11 +775,10 @@ impl Options {
             }))
             .child(
                 Input::new(input)
+                    .small()
                     .appearance(false)
                     .aria_label(name)
-                    .h(px(24.))
                     .px(px(padding))
-                    .py_0()
                     .text_align(TextAlign::Center)
                     .text_size(px(12.))
                     .text_color(gpui::white()),
