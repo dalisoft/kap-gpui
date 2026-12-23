@@ -1,10 +1,10 @@
 //! Exports run on their own, whichever windows are open.
 
-mod manager;
+pub(crate) mod manager;
 mod pipeline;
-mod queue;
+pub(crate) mod queue;
 pub mod save;
-mod view;
+pub(crate) mod view;
 
 use crate::ui::{platform::OpenApp, window};
 use gpui::{App, Entity, Global, prelude::*, px, size};
@@ -54,7 +54,7 @@ fn set_engine(engine: Arc<dyn pipeline::Engine>, cx: &mut App) {
     cx.set_global(Exports(manager));
 }
 
-fn manager(cx: &App) -> Option<Entity<ExportManager>> {
+pub(crate) fn manager(cx: &App) -> Option<Entity<ExportManager>> {
     cx.try_global::<Exports>().map(|exports| exports.0.clone())
 }
 
@@ -69,9 +69,9 @@ pub fn open(cx: &mut App) {
     let Some(manager) = manager(cx) else { return };
     let options = window::Options {
         title: "Exports".into(),
-        size: size(px(420.), px(440.)),
-        min_size: size(px(340.), px(260.)),
-        resizable: true,
+        size: size(px(320.), px(360.)),
+        min_size: size(px(320.), px(360.)),
+        resizable: false,
     };
     window::open_or_focus(WINDOW.into(), options, cx, |window, cx| {
         cx.new(|cx| view::Exports::new(manager, window, cx))

@@ -44,6 +44,19 @@ impl Export {
     }
 }
 
+impl Export {
+    /// The name with the format's id, as in `Kapture.hevc`: Kap 3 tells the MP4 formats apart so.
+    pub fn title_with_format(&self) -> SharedString {
+        let name = self.file_name();
+        let extension = self.request.options.format.extension();
+        let stem = name
+            .strip_suffix(extension)
+            .and_then(|name| name.strip_suffix('.'))
+            .unwrap_or(&name);
+        format!("{stem}.{}", self.request.options.format.id()).into()
+    }
+}
+
 enum Event {
     Update(Run, Update),
     Done(Run, Result<Output>),
@@ -172,7 +185,7 @@ impl ExportManager {
                 return;
             }
         };
-        export.message = "Starting…".into();
+        export.message = "Loading…".into();
         export.fraction = None;
         export._dir = Some(dir.clone());
         let job = Arc::new(Job {
@@ -237,13 +250,14 @@ impl ExportManager {
         export.fraction = None;
         let title = match result {
             Ok(output) => {
-                export.message = if output.is_saved {
-                    "Saved".into()
-                } else {
-                    "Export completed".into()
-                };
+                export.message = "Export completed".into();
+                let is_saved = output.is_saved;
                 export.output = Some(output).filter(|output| !output.file.as_os_str().is_empty());
-                "Export completed"
+                if is_saved {
+                    "File saved successfully!"
+                } else {
+                    "Export completed"
+                }
             }
             Err(error) if error.is_canceled() => {
                 export.message = "Export canceled".into();

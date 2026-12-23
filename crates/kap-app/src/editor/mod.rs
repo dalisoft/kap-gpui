@@ -7,6 +7,7 @@ mod player;
 mod share;
 mod timeline;
 mod view;
+pub mod widgets;
 
 use crate::ui::{
     frame::Source,
