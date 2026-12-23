@@ -31,7 +31,7 @@ mod state;
 mod tray;
 mod ui;
 
-use gpui::{App, QuitMode};
+use gpui::{App, AppContext as _, QuitMode};
 use gpui_component::Theme;
 use instance::Instance;
 use std::time::Duration;
@@ -104,6 +104,8 @@ fn start(arguments: Vec<String>, cx: &mut App) {
         .detach();
     }
 
+    detect_hardware(cx);
+
     let recovered = recovery::check(cx);
     match std::env::var("KAP_OPEN").as_deref() {
         Ok("cropper") => cropper::open(cx),
@@ -115,6 +117,21 @@ fn start(arguments: Vec<String>, cx: &mut App) {
         Err(_) if !recovered => cropper::open(cx),
         Err(_) => {}
     }
+}
+
+/// Test encodes take about half a second, which the first editor or export would wait for.
+fn detect_hardware(cx: &mut App) {
+    let settings = state::settings(cx);
+    if !settings.hardware_encode && !settings.hardware_decode {
+        return;
+    }
+    // After whatever opens at launch has been drawn.
+    let wait = cx.background_executor().timer(Duration::from_secs(2));
+    cx.background_spawn(async move {
+        wait.await;
+        kap_core::hw::detect();
+    })
+    .detach();
 }
 
 /// Starting hidden makes sense only with a tray. At login Kap may be faster than the panel.
