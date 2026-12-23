@@ -58,6 +58,10 @@ pub struct Overlay {
     pointer: Pos,
     focus: FocusHandle,
     active: bool,
+    /// The cursor of the last frame.
+    shown_cursor: CursorStyle,
+    #[cfg(test)]
+    pub frames: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -128,6 +132,9 @@ impl Overlay {
             pointer: Pos::default(),
             focus,
             active,
+            shown_cursor: CursorStyle::Arrow,
+            #[cfg(test)]
+            frames: 0,
             _subscriptions: vec![
                 cx.subscribe_in(&width, window, |this, input, event, window, cx| {
                     this.size_typed(input, true, event, window, cx);
@@ -364,7 +371,9 @@ impl Overlay {
             activate(self.display_id, cx);
         }
         // The cursor depends on what is below it.
-        cx.notify();
+        if self.cursor(cx) != self.shown_cursor {
+            cx.notify();
+        }
     }
 
     fn released(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -545,6 +554,10 @@ fn handle_cursor(handle: Handle) -> CursorStyle {
 
 impl Render for Overlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.frames += 1;
+        }
         let base = div().size_full().relative().overflow_hidden();
         let recording = recorder::phase(cx) != Phase::Idle;
         let scale = window.scale_factor();
@@ -557,13 +570,14 @@ impl Render for Overlay {
         let picking = self.is_picking(cx);
         let busy = self.selection.is_dragging();
         let view = cx.entity();
+        self.shown_cursor = self.cursor(cx);
         base.id("overlay")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::key_pressed))
             .on_action(cx.listener(|this, &SetRatio(width, height), window, cx| {
                 this.set_ratio(Ratio(width, height), window, cx);
             }))
-            .cursor(self.cursor(cx))
+            .cursor(self.shown_cursor)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::pressed))
             // Unlike element listeners these also fire while dragging past the edge.
             .child(

@@ -128,3 +128,28 @@ fn the_portal_window_records_and_closes_from_the_keyboard(cx: &mut TestAppContex
     // It must not cover the desktop's own picker.
     assert!(!cx.update(|cx| is_open(cx)));
 }
+
+#[gpui::test]
+fn draws_only_when_something_changes(cx: &mut TestAppContext) {
+    setup(cx);
+    let (view, mut window) = show(cx);
+    drag(at(100., 100.), at(400., 300.), &mut window);
+    let none = Modifiers::none();
+    window.simulate_mouse_move(at(600., 400.), None, none);
+    window.run_until_parked();
+    let frames = |window: &VisualTestContext| view.read_with(window, |view, _| view.frames);
+
+    let before = frames(&window);
+    for x in 0..20 {
+        window.simulate_mouse_move(at(600. + x as f32, 400.), None, none);
+    }
+    assert_eq!(frames(&window), before, "the same cursor");
+    window.simulate_mouse_move(at(200., 200.), None, none);
+    assert_eq!(frames(&window), before + 1, "another cursor");
+
+    cx.update(close);
+    let closed = view.downgrade();
+    drop((view, window));
+    cx.run_until_parked();
+    assert!(closed.upgrade().is_none(), "nothing keeps a closed overlay");
+}
