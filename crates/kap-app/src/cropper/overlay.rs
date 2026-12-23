@@ -58,6 +58,8 @@ pub struct Overlay {
     pointer: Pos,
     focus: FocusHandle,
     active: bool,
+    /// Whether the overlay only marks what is being recorded.
+    recording: bool,
     /// The cursor of the last frame.
     shown_cursor: CursorStyle,
     #[cfg(test)]
@@ -132,6 +134,7 @@ impl Overlay {
             pointer: Pos::default(),
             focus,
             active,
+            recording: recorder::phase(cx) != Phase::Idle,
             shown_cursor: CursorStyle::Arrow,
             #[cfg(test)]
             frames: 0,
@@ -151,7 +154,14 @@ impl Overlay {
                     this.active = active;
                     cx.notify();
                 }),
-                cx.observe(&Recorder::global(cx), |_, _, cx| cx.notify()),
+                // The recorder also reports every second that passes, which changes nothing here.
+                cx.observe(&Recorder::global(cx), |this, recorder, cx| {
+                    let recording = recorder.read(cx).phase() != Phase::Idle;
+                    if this.recording != recording {
+                        this.recording = recording;
+                        cx.notify();
+                    }
+                }),
                 cx.observe(&settings, |_, _, cx| {
                     cx.notify();
                 }),
@@ -559,9 +569,9 @@ impl Render for Overlay {
             self.frames += 1;
         }
         let base = div().size_full().relative().overflow_hidden();
-        let recording = recorder::phase(cx) != Phase::Idle;
         let scale = window.scale_factor();
-        if recording {
+        // Reading the recorder here would redraw the overlay whenever it notifies.
+        if self.recording {
             return base
                 .children(self.dims(0.1, scale))
                 .children(self.active.then(|| self.outline(false, scale)).flatten())

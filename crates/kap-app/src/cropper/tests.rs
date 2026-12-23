@@ -147,6 +147,16 @@ fn draws_only_when_something_changes(cx: &mut TestAppContext) {
     window.simulate_mouse_move(at(200., 200.), None, none);
     assert_eq!(frames(&window), before + 1, "another cursor");
 
+    // The first key after the mouse ends hovering, which GPUI draws.
+    window.simulate_keystrokes("a");
+    let before = frames(&window);
+    for _ in 0..5 {
+        // As the recorder does every second. A window is drawn before it handles a key.
+        cx.update(|cx| Recorder::global(cx).update(cx, |_, cx| cx.notify()));
+        window.simulate_keystrokes("a");
+    }
+    assert_eq!(frames(&window), before, "the same recorder phase");
+
     cx.update(close);
     let closed = view.downgrade();
     drop((view, window));
