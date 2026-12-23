@@ -279,11 +279,20 @@ fn decode_method(backend: Backend) -> (&'static str, &'static str) {
     }
 }
 
+/// Quick Sync, VA-API and AMF reach the GPU through a render node on Linux. NVIDIA's driver has
+/// its own devices, which may not exist before its first use.
+fn is_possible(backend: Backend, os: &str, nodes: &[PathBuf]) -> bool {
+    os != "linux" || backend == Backend::Nvenc || !nodes.is_empty()
+}
+
 fn detect_with(ffmpeg: &Path, os: &str, nodes: &[PathBuf]) -> Detected {
     let listed = ffmpeg::encoders(ffmpeg);
     let mut found = Detected::default();
     let mut select = |codec: Codec| {
         for &backend in encode_candidates(os) {
+            if !is_possible(backend, os, nodes) {
+                continue;
+            }
             let name = format!("{}_{}", codec.name(), backend.suffix());
             if listed.as_ref().is_some_and(|names| !names.contains(&name)) {
                 continue;
@@ -591,27 +600,54 @@ mod tests {
         assert_eq!(detect(), found);
     }
 
+    /// A stand-in for FFmpeg that lists every encoder, logs each test and then runs `body`.
+    #[cfg(unix)]
+    fn fake_ffmpeg(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("ffmpeg");
+        let text = format!(
+            r#"#!/bin/sh
+case "$*" in
+  *-encoders*) for c in h264 hevc av1; do for b in nvenc qsv vaapi amf videotoolbox; do echo " V....D ${{c}}_$b x"; done; done; exit;;
+esac
+echo "$*" >> '{0}/log'
+cd '{0}'
+{body}
+"#,
+            dir.display()
+        );
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A process forked by another test can hold the file open for a moment.
+        while let Err(error) = std::process::Command::new(&script)
+            .arg("-encoders")
+            .output()
+        {
+            assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        script
+    }
+
+    #[cfg(unix)]
+    fn log(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("log")).unwrap_or_default()
+    }
+
     #[cfg(unix)]
     #[test]
     fn selects_the_first_backend_that_really_encodes() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("ffmpeg");
-        // Lists everything, but only runs VA-API on the second node, without AV1.
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-case "$*" in
-  *-encoders*) for c in h264 hevc av1; do for b in nvenc qsv vaapi amf; do echo " V....D ${c}_$b x"; done; done;;
+        // Only runs VA-API on the second node, without AV1.
+        let script = fake_ffmpeg(
+            dir.path(),
+            r#"case "$*" in
   *libx264*) ;;
   *av1_vaapi*) exit 1;;
   *renderD129*) ;;
   *) echo "no device" >&2; exit 1;;
-esac
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+esac"#,
+        );
         let nodes = ["/dev/dri/renderD128", "/dev/dri/renderD129"].map(PathBuf::from);
         let found = detect_with(&script, "linux", &nodes);
         assert_eq!(
@@ -628,5 +664,17 @@ esac
             detect_with(&script, "windows", &[]).hardware,
             Hardware::default()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_backends_without_a_render_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_ffmpeg(dir.path(), "exit 1");
+        let found = detect_with(&script, "linux", &[]);
+        assert_eq!(found.hardware, Hardware::default());
+        let log = log(dir.path());
+        assert_eq!(log.lines().count(), 3, "{log}");
+        assert!(log.lines().all(|line| line.contains("_nvenc")), "{log}");
     }
 }
