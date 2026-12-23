@@ -5,7 +5,9 @@ use crate::{
 };
 use std::{
     ffi::OsString,
+    panic::resume_unwind,
     path::{Path, PathBuf},
+    thread,
     time::Duration,
 };
 
@@ -98,58 +100,24 @@ impl Estimator {
         let dir = tempfile::Builder::new()
             .prefix("kap-gif-estimate-")
             .tempdir_in(&self.temporary_root)?;
-        let output = dir.path().join("sample.gif");
-        let palette = dir.path().join("palette.png");
-        let filter = format!(
-            "fps={},scale={}:{}:flags=lanczos",
-            options.fps, options.width, options.height
-        );
-        let mut bytes = 0;
-        for sample in &samples {
-            let mut source = list(&["-v", "error", "-nostdin", "-y"]);
-            source.extend(list(&["-ss", &sample.start.to_string()]));
-            source.extend(list(&["-t", &sample.duration.to_string()]));
-            source.extend(["-i".into(), input.clone().into()]);
-
-            let repeat = if settings.loop_exports { "0" } else { "-1" };
-
-            // Decoding dominates, so small samples are decoded once and split. Large ones take
-            // two passes, which avoids holding every frame in memory.
-            let buffer = self.buffer_bytes / samples.len() as u64;
-            let graph = if frame_bytes(options, sample) <= buffer {
-                format!("[0:v]{filter},split[x][y];[y]palettegen[p];[x][p]paletteuse")
-            } else {
-                let mut args = source.clone();
-                args.extend(list(&["-vf", &format!("{filter},palettegen")]));
-                args.push(palette.clone().into());
-                step("ffmpeg", &self.ffmpeg, &args, cancel)?;
-                source.extend(["-i".into(), palette.clone().into()]);
-                format!("[0:v]{filter}[x];[x][1:v]paletteuse")
-            };
-
-            let mut args = source;
-            args.extend(list(&[
-                "-filter_complex_threads",
-                "1",
-                "-filter_complex",
-                &graph,
-                "-an",
-                "-loop",
-                repeat,
-            ]));
-            args.push(output.clone().into());
-            step("ffmpeg", &self.ffmpeg, &args, cancel)?;
-
-            if let Some(gifsicle) = &self.gifsicle {
-                let mut args = list(&["--batch"]);
-                if settings.lossy_compression {
-                    args.push("--lossy=50".into());
-                }
-                args.push(output.clone().into());
-                step("gifsicle", gifsicle, &args, cancel)?;
-            }
-            bytes += std::fs::metadata(&output)?.len();
-        }
+        // At most three samples, each in its own FFmpeg.
+        let sizes: Vec<Result<u64>> = thread::scope(|scope| {
+            let jobs: Vec<_> = samples
+                .iter()
+                .enumerate()
+                .map(|(index, sample)| {
+                    let files = dir.path().join(index.to_string());
+                    let (input, count) = (&input, samples.len());
+                    scope.spawn(move || {
+                        self.sample(options, settings, input, sample, count, &files, cancel)
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap_or_else(|panic| resume_unwind(panic)))
+                .collect()
+        });
+        let bytes = sizes.into_iter().sum::<Result<u64>>()?;
         let sampled: f64 = samples.iter().map(|sample| sample.duration).sum();
         let estimate = (bytes as f64 * (options.end - options.start) / sampled).round();
         if estimate < 1.0 {
@@ -157,15 +125,89 @@ impl Estimator {
         }
         Ok(estimate as u64)
     }
+
+    /// Encodes one sample and returns its size. `files` is the path prefix for its outputs.
+    #[allow(clippy::too_many_arguments)]
+    fn sample(
+        &self,
+        options: &ConversionOptions,
+        settings: &Settings,
+        input: &Path,
+        sample: &Sample,
+        count: usize,
+        files: &Path,
+        cancel: &CancelToken,
+    ) -> Result<u64> {
+        let output = files.with_extension("gif");
+        let palette = files.with_extension("png");
+        let timeout = step_timeout(count);
+        let filter = format!(
+            "fps={},scale={}:{}:flags=lanczos",
+            options.fps, options.width, options.height
+        );
+        let mut source = list(&["-v", "error", "-nostdin", "-y"]);
+        source.extend(list(&["-ss", &sample.start.to_string()]));
+        source.extend(list(&["-t", &sample.duration.to_string()]));
+        source.extend(["-i".into(), input.into()]);
+        let repeat = if settings.loop_exports { "0" } else { "-1" };
+
+        // Decoding dominates, so small samples are decoded once and split. Large ones take two
+        // passes, which avoids holding every frame in memory.
+        let buffer = self.buffer_bytes / count as u64;
+        let graph = if frame_bytes(options, sample) <= buffer {
+            format!("[0:v]{filter},split[x][y];[y]palettegen[p];[x][p]paletteuse")
+        } else {
+            let mut args = source.clone();
+            args.extend(list(&["-vf", &format!("{filter},palettegen")]));
+            args.push(palette.clone().into());
+            step("ffmpeg", &self.ffmpeg, &args, timeout, cancel)?;
+            source.extend(["-i".into(), palette.into()]);
+            format!("[0:v]{filter}[x];[x][1:v]paletteuse")
+        };
+
+        let mut args = source;
+        args.extend(list(&[
+            "-filter_complex_threads",
+            "1",
+            "-filter_complex",
+            &graph,
+            "-an",
+            "-loop",
+            repeat,
+        ]));
+        args.push(output.clone().into());
+        step("ffmpeg", &self.ffmpeg, &args, timeout, cancel)?;
+
+        if let Some(gifsicle) = &self.gifsicle {
+            let mut args = list(&["--batch"]);
+            if settings.lossy_compression {
+                args.push("--lossy=50".into());
+            }
+            args.push(output.clone().into());
+            step("gifsicle", gifsicle, &args, timeout, cancel)?;
+        }
+        Ok(std::fs::metadata(&output)?.len())
+    }
 }
 
-fn step(tool: &str, program: &Path, args: &[OsString], cancel: &CancelToken) -> Result<()> {
+fn step_timeout(samples: usize) -> Duration {
+    // Concurrent samples share the machine.
+    STEP_TIMEOUT * samples as u32
+}
+
+fn step(
+    tool: &str,
+    program: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<()> {
     run(
         &Job {
             tool,
             program,
             args,
-            timeout: Some(STEP_TIMEOUT),
+            timeout: Some(timeout),
             cancel,
         },
         |_| {},
@@ -176,7 +218,7 @@ fn step(tool: &str, program: &Path, args: &[OsString], cancel: &CancelToken) -> 
 mod tests {
     use super::*;
     use crate::{Format, convert};
-    use std::{fs, sync::OnceLock, thread, time::Instant};
+    use std::{fs, sync::OnceLock, time::Instant};
 
     fn source() -> &'static Path {
         static SOURCE: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
