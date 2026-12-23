@@ -191,10 +191,10 @@ commands:
           name: Package
           no_output_timeout: 30m
           command: |
-            for target in << parameters.targets >>; do
-              rustup target add "$target"
-              KAP_TARGET=$target scripts/package.sh
-            done
+            rustup target add << parameters.targets >>
+            # All at once, which uses the processor better than one after the other.
+            cargo build --release --locked -p kap-app $(printf -- '--target %s ' << parameters.targets >>)
+            for target in << parameters.targets >>; do KAP_TARGET=$target scripts/package.sh; done
             mkdir packages
             mv dist/Kap-* packages/
       - save_cache:
