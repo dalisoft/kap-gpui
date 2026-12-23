@@ -55,9 +55,16 @@ Measured on a Mac with an M1 Max (10 cores) and macOS 15.8.
 
 | | Kap 3.6.0 (Electron) | Kap GPUI |
 | --- | --- | --- |
+| Launch until the selection shows | 1.76 s | 0.22 s |
+| Quit | 58 ms | 23 ms |
+| Memory with the selection open | 486 MB | 214 MB |
+| Processor use with the selection open | 2.8% | 0.0% |
+| Processes | 5 | 1 |
 | Size of the installed app | 289 MB | 128 MB |
 
-FFmpeg and FFprobe are 86 MB of the 128 MB. While it waits in the menu bar, Kap GPUI is a single process with a memory footprint of 29 MB that uses 0.0% of the processor. There are no numbers for Kap 3 in the same state yet.
+Except for the size, these are the median of 5 launches with new profiles and two 2560 × 1440 Retina displays. The very first launch took longer: 2.1 s and 0.63 s. Both apps ran natively on Apple silicon.
+
+In Kap GPUI, the selection closes about 40 ms after you press Esc and is back about 165 ms after you press the menu bar icon (4 tries each). While it waits in the menu bar, it needs 29 MB of memory and 0.0% of the processor. FFmpeg and FFprobe are 86 MB of its 128 MB.
 
 Exporting a 10-second 4K screen recording at 60 fps (code on screen, partly scrolling):
 
