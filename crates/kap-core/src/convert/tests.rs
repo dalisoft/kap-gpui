@@ -11,8 +11,8 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// The first seconds of `input@2x.mp4`. GIF palettes are made from the whole input, so the
-/// complete file would take most of the suite's time.
+/// The first seconds of `input@2x.mp4`. GIFs are decoded from the beginning, so the complete
+/// file would take most of the suite's time.
 fn short_clip() -> PathBuf {
     static CLIP: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
     CLIP.get_or_init(|| {
@@ -174,10 +174,23 @@ fn software_arguments_match_the_original() {
         joined(&apng_args(&whole(Format::Apng), false, Path::new("/o"))),
         "-i /in.mp4 -vf fps=30 -plays 1 -an /o"
     );
+    // A trimmed start is the one difference from the original.
     let gif = sample(Format::Gif);
     assert_eq!(
         joined(&palette_args(&gif, Path::new("/p"))),
-        "-i /in.mp4 -vf fps=30,scale=469:839:flags=lanczos,palettegen -ss 30 -to 43.5 /p"
+        "-i /in.mp4 -vf fps=30,scale=469:839:flags=lanczos,trim=start=30:duration=13.5,palettegen /p"
+    );
+    let from_zero = ConversionOptions {
+        start: 0.0,
+        ..sample(Format::Gif)
+    };
+    assert_eq!(
+        joined(&palette_args(&from_zero, Path::new("/p"))),
+        "-i /in.mp4 -vf fps=30,scale=469:839:flags=lanczos,palettegen -ss 0 -to 43.5 /p"
+    );
+    assert_eq!(
+        joined(&palette_args(&whole(Format::Gif), Path::new("/p"))),
+        "-i /in.mp4 -vf fps=30,palettegen /p"
     );
     assert_eq!(
         joined(&gif_args(
@@ -387,23 +400,112 @@ fn svt_replaces_a_missing_libaom() {
     assert!(info.has_audio);
 }
 
-/// `drops_palette` must agree with FFmpeg, or GIFs would lose a palette they had.
+/// 6 s at 10 fps: 2 s red, then 2 s of blue shades, then 2 s green.
+fn color_clip(dir: &Path) -> PathBuf {
+    let file = dir.join("colors.mp4");
+    let status = ffmpeg::command(ffmpeg::ffmpeg_path().unwrap())
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=64x36:r=10:d=2",
+        ])
+        .args(["-f", "lavfi", "-i"])
+        .arg(
+            "gradients=s=64x36:r=10:d=2:c0=0x000020:c1=0x4060ff:x0=0:y0=0:x1=63:y1=0:speed=0.00001",
+        )
+        .args(["-f", "lavfi", "-i", "color=green:s=64x36:r=10:d=2"])
+        .args(["-filter_complex", "concat=n=3,format=yuv420p"])
+        .args(["-c:v", "libx264", "-crf", "1"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    file
+}
+
+/// The colors of a palette as RGB.
+fn palette_colors(palette: &Path) -> Vec<[u8; 3]> {
+    let output = ffmpeg::command(ffmpeg::ffmpeg_path().unwrap())
+        .args(["-v", "error", "-i"])
+        .arg(palette)
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let (colors, _) = output.stdout.as_chunks::<4>();
+    colors
+        .iter()
+        .filter(|color| color[3] == 255)
+        .map(|color| [color[0], color[1], color[2]])
+        .collect()
+}
+
+/// Kap 3.x lost the palette of every GIF with a trimmed start.
 #[test]
-fn skips_only_palettes_that_ffmpeg_drops() {
+fn trimmed_gifs_get_the_colors_of_their_part() {
     let dir = tempfile::tempdir().unwrap();
-    for (start, dropped) in [(0.0, false), (0.04, false), (0.1, true), (2.0, true)] {
+    let input = color_clip(dir.path());
+    let is_red = |color: &[u8; 3]| color[0] > 128 && color[2] < 64;
+    let is_green = |color: &[u8; 3]| color[1] > 100 && color[2] < 64;
+    let tools = software();
+    // The last trim is shorter than half a frame.
+    for (start, end) in [(2.0, 4.0), (2.5, 3.5), (3.0, 3.01)] {
         let options = ConversionOptions {
             fps: 10,
-            input: short_clip(),
-            ..options(Format::Gif, "", (64, 36), (start, 4.0))
+            input: input.clone(),
+            ..options(Format::Gif, "", (64, 36), (start, end))
         };
         let palette = dir.path().join(format!("{start}.png"));
-        let args = palette_args(&options, &palette);
-        software()
+        let mut args = tools.seek(&options, &CancelToken::new()).unwrap();
+        assert!(!args.is_empty());
+        args.extend(palette_args(&options, &palette));
+        tools
             .own(&args, &options, "", &|_| {}, &CancelToken::new())
             .unwrap();
-        assert_eq!(drops_palette(&options), dropped, "{start}");
-        assert_eq!(!palette.exists(), dropped, "{start}");
+        let colors = palette_colors(&palette);
+        assert!(colors.len() > 10, "{start}: {colors:?}");
+        assert!(
+            !colors.iter().any(|c| is_red(c) || is_green(c)),
+            "{start}: {colors:?}"
+        );
+
+        // Compare the export with its source, frame by frame.
+        let output = dir.path().join("trimmed.gif");
+        tools
+            .convert(
+                &options,
+                &Settings::default(),
+                &output,
+                &|_| {},
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let pixels = |file: &Path, after: &[&str]| {
+            let output = ffmpeg::command(ffmpeg::ffmpeg_path().unwrap())
+                .args(["-v", "error"])
+                .arg("-i")
+                .arg(file)
+                .args(after)
+                .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        let (start, end) = (start.to_string(), end.to_string());
+        let expected = pixels(&input, &["-vf", "fps=10", "-ss", &start, "-to", &end]);
+        let actual = pixels(&output, &["-fps_mode", "passthrough"]);
+        assert_eq!(actual.len(), expected.len());
+        let error: u64 = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        let mean = error as f64 / actual.len() as f64;
+        assert!(mean < 2.0, "{start}: {mean}");
     }
 }
 

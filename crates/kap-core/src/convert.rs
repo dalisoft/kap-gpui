@@ -2,7 +2,8 @@
 //!
 //! Software arguments are exactly those of Kap 3.x (`main/converters/h264.ts`): their size at a
 //! given quality is what people rely on. Only global options (logging, progress, overwriting) and
-//! a coarse seek for trims are added in front, which do not affect the output.
+//! a coarse seek for trims are added in front, which do not affect the output. The one exception
+//! is the palette of GIFs with a trimmed start, see `palette_args`.
 
 use crate::{
     CancelToken, ConversionOptions, Error, Format, Progress, Result, ffmpeg,
@@ -120,8 +121,8 @@ impl Tools {
             _ => None,
         };
         let partial = Partial::new(output)?;
-        // Formats that decode from the beginning and trim the output. H.264 seeks by itself. GIF
-        // keeps the arguments of Kap 3.x, whose palette covers the whole recording.
+        // Formats that decode from the beginning and trim the output. H.264 seeks by itself, and
+        // `gif` only for its palette.
         let trims = match options.format {
             Format::Hevc | Format::Av1 | Format::Webm => needs_resize(options),
             Format::Apng => options.should_crop,
@@ -267,20 +268,18 @@ impl Tools {
         // Not next to the output: FFmpeg reads `%` in the path of an image as a pattern.
         let dir = tempfile::tempdir()?;
         let palette = dir.path().join("palette.png");
-        // This pass reads the whole clip but writes one frame, so FFmpeg reports no position.
+        // This pass reads many frames but writes one, so FFmpeg reports no position.
         progress(Progress {
             label: CONVERTING.into(),
             ..Default::default()
         });
-        if !drops_palette(options) {
-            self.own(
-                &palette_args(options, &palette),
-                options,
-                CONVERTING,
-                &|_| {},
-                cancel,
-            )?;
-        }
+        let mut args = if trims_start(options) {
+            self.seek(options, cancel)?
+        } else {
+            Vec::new()
+        };
+        args.extend(palette_args(options, &palette));
+        self.own(&args, options, CONVERTING, &|_| {}, cancel)?;
         // Sometimes if the clip is too short or fps too low, the palette is not generated.
         let palette = palette.exists().then_some(palette);
         let args = gif_args(options, palette.as_deref(), settings.loop_exports, output);
@@ -644,18 +643,27 @@ fn apng_args(options: &ConversionOptions, repeat: bool, output: &Path) -> Vec<Os
     args
 }
 
-/// FFmpeg gives a palette the time 0, so the trim in `palette_args` cuts it when it starts at a
-/// later frame. That pass would read the whole recording and write nothing.
-fn drops_palette(options: &ConversionOptions) -> bool {
-    options.should_crop && options.start * f64::from(options.fps) >= 1.0
+fn trims_start(options: &ConversionOptions) -> bool {
+    options.should_crop && options.start > 0.0
 }
 
+/// Kap 3.x trims the output here too. FFmpeg gives a palette the time 0, so a trimmed start cut the
+/// palette itself, and the GIF got FFmpeg's generic colors. Such GIFs now trim the frames that the
+/// palette is made from. All others keep the arguments of Kap 3.x and stay the same.
 fn palette_args(options: &ConversionOptions, palette: &Path) -> Vec<OsString> {
     let mut args = input(options);
-    let filter = format!("{},palettegen", frame_filter(options));
-    args.extend(list(&["-vf", &filter]));
-    if options.should_crop {
-        args.extend(output_trim(options));
+    let filter = frame_filter(options);
+    if trims_start(options) {
+        let start = options.start;
+        // At least one frame: FFmpeg rounds less than half of one to 0, which means no limit.
+        let duration = (options.end - start).max(1.0 / f64::from(options.fps));
+        let trim = format!("trim=start={start}:duration={duration}");
+        args.extend(list(&["-vf", &format!("{filter},{trim},palettegen")]));
+    } else {
+        args.extend(list(&["-vf", &format!("{filter},palettegen")]));
+        if options.should_crop {
+            args.extend(output_trim(options));
+        }
     }
     args.push(palette.into());
     args
