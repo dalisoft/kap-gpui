@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Kap
+Comment=Screen recorder
+Exec=kap %U
+Icon=kap
+Terminal=false
+Categories=AudioVideo;Recorder;
+MimeType=video/mp4;video/quicktime;x-scheme-handler/kap;
