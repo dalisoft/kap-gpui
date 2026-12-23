@@ -420,11 +420,14 @@ impl Resolver {
         let result = fs::read(path)
             .map_err(|error| format!("{}: {error}", path.display()))
             .and_then(|bytes| {
-                let source = String::from_utf8_lossy(&bytes);
-                let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
+                let mut source = String::from_utf8(bytes)
+                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+                if source.starts_with('\u{feff}') {
+                    source.drain(..'\u{feff}'.len_utf8());
+                }
                 if path.extension().is_some_and(|e| e == "json") {
                     return Ok(Compiled {
-                        code: source.to_owned(),
+                        code: source,
                         ..Compiled::default()
                     });
                 }
@@ -795,5 +798,18 @@ mod tests {
         assert_eq!(found(), Ok(Resolved::File(late.clone())));
         fs::remove_file(&late).unwrap();
         assert!(found().is_err());
+    }
+
+    #[test]
+    fn reads_marked_and_broken_text() {
+        let (_dir, resolver) = tree(&[("marked.js", "\u{feff}f()"), ("marked.json", "\u{feff}{}")]);
+        let code = |name: &str| {
+            let compiled = resolver.compile(&resolver.root().join(name));
+            compiled.as_ref().as_ref().unwrap().code.clone()
+        };
+        assert_eq!(code("marked.js"), "f()");
+        assert_eq!(code("marked.json"), "{}");
+        fs::write(resolver.root().join("broken.js"), b"f('\xff')").unwrap();
+        assert_eq!(code("broken.js"), "f('\u{fffd}')");
     }
 }

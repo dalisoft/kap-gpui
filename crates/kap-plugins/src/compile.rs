@@ -49,7 +49,7 @@ pub struct Compiled {
 }
 
 /// `module` is the `"type": "module"` flag of the nearest package.json; `None` when undeclared.
-pub fn compile(path: &Path, source: &str, module: Option<bool>) -> Result<Compiled, String> {
+pub fn compile(path: &Path, source: String, module: Option<bool>) -> Result<Compiled, String> {
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("js");
     let source_type = match extension {
         "mjs" => SourceType::mjs(),
@@ -64,16 +64,25 @@ pub fn compile(path: &Path, source: &str, module: Option<bool>) -> Result<Compil
         _ => SourceType::unambiguous(),
     };
     let typescript = matches!(extension, "ts" | "mts" | "cts" | "tsx");
-    match process(path, source, source_type) {
+    let result = match process(path, &source, source_type) {
         // Sloppy scripts that only parse outside module mode, e.g. using `with` or `await` as a name.
         Err(error) if !typescript && extension != "mjs" => {
-            process(path, source, SourceType::cjs()).map_err(|_| error)
+            process(path, &source, SourceType::cjs()).map_err(|_| error)
         }
         result => result,
-    }
+    };
+    result.map(|(mut compiled, code)| {
+        compiled.code = code.unwrap_or(source);
+        compiled
+    })
 }
 
-fn process(path: &Path, source: &str, source_type: SourceType) -> Result<Compiled, String> {
+/// The code comes separately, and is `None` when the source can run as it is.
+fn process(
+    path: &Path,
+    source: &str,
+    source_type: SourceType,
+) -> Result<(Compiled, Option<String>), String> {
     let allocator = Allocator::default();
     let mut program = parse(&allocator, path, source, source_type)?;
     let mut facts = Facts::default();
@@ -129,10 +138,11 @@ fn process(path: &Path, source: &str, source_type: SourceType) -> Result<Compile
             path.display()
         ));
     }
-    compiled.code = lower_module(code, &program, compiled.esm);
+    let lowered = (compiled.esm || facts.module_syntax || program.hashbang.is_some())
+        .then(|| lower_module(code, &program, compiled.esm));
     compiled.imports = facts.imports;
     compiled.electron = facts.electron;
-    Ok(compiled)
+    Ok((compiled, lowered.or(transformed)))
 }
 
 fn parse<'a>(
@@ -179,6 +189,8 @@ struct Facts {
     guards: usize,
     top_level_await: bool,
     too_new: bool,
+    /// Has `import()` or `import.meta`, which even scripts need lowered.
+    module_syntax: bool,
 }
 
 impl Facts {
@@ -261,7 +273,12 @@ impl<'a> Visit<'a> for Facts {
         walk::walk_call_expression(self, it);
     }
 
+    fn visit_import_meta(&mut self, _: &ImportMeta) {
+        self.module_syntax = true;
+    }
+
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+        self.module_syntax = true;
         if let Expression::StringLiteral(literal) = &it.source {
             self.add(text(literal), ImportKind::Import);
         }
@@ -630,7 +647,7 @@ mod tests {
     use super::*;
 
     fn run(name: &str, source: &str) -> Compiled {
-        compile(Path::new(name), source, None).unwrap()
+        compile(Path::new(name), source.into(), None).unwrap()
     }
 
     #[test]
@@ -648,6 +665,23 @@ mod tests {
             seen,
             [("a", false, false), ("b", true, true), ("c", true, false)]
         );
+    }
+
+    #[test]
+    fn lowers_module_syntax_in_scripts() {
+        let compiled = run("x.cjs", "#!/usr/bin/env node\nimport('a');");
+        assert_eq!(compiled.code, "\n__kap.importDynamic('a');");
+        let compiled = run("x.cjs", "#!/usr/bin/env node\nf();");
+        assert_eq!(compiled.code, "\nf();");
+        let compiled = run("x.js", "module.exports = () => import.meta.url;");
+        assert!(
+            compiled.code.contains("__kap.meta.url"),
+            "{}",
+            compiled.code
+        );
+        let compiled = run("x.js", "function f() { using a = import('a'); }");
+        assert!(compiled.code.contains("__kap.importDynamic(\"a\")"));
+        assert!(!compiled.code.contains("using a"), "{}", compiled.code);
     }
 
     #[test]
@@ -693,8 +727,8 @@ mod tests {
 
     #[test]
     fn reports_syntax_errors_with_a_line() {
-        let error = compile(Path::new("x.js"), "let a;\nlet = = 3", None).unwrap_err();
+        let error = compile(Path::new("x.js"), "let a;\nlet = = 3".into(), None).unwrap_err();
         assert!(error.starts_with("x.js:2:"), "{error}");
-        assert!(compile(Path::new("x.mjs"), "await 1", None).is_err());
+        assert!(compile(Path::new("x.mjs"), "await 1".into(), None).is_err());
     }
 }
