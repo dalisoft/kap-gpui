@@ -219,7 +219,11 @@ fn global_bounds(id: u64, bounds: Rect, known: &[kap_capture::Display]) -> Rect 
 
 fn open_overlays(session: Entity<Session>, cx: &mut App) -> Vec<Task<()>> {
     // Before any overlay could be part of the picture.
-    let screens: Vec<_> = screens(cx)
+    let mut screens = screens(cx);
+    // Windows open one after another; the display with the pointer shouldn't wait for the rest.
+    let active = session.read(cx).active;
+    screens.sort_by_key(|screen| screen.id != active);
+    let screens: Vec<_> = screens
         .into_iter()
         .map(|screen| {
             let backdrop = native::backdrop(screen.id)
