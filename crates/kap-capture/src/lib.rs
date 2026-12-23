@@ -57,8 +57,18 @@ pub trait Recording: Send {
     fn stop(self: Box<Self>) -> Result<PathBuf>;
 }
 
-mod stub;
-use stub as platform;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod child;
+
+#[cfg(target_os = "linux")]
+#[path = "linux/mod.rs"]
+mod platform;
+#[cfg(target_os = "windows")]
+#[path = "windows.rs"]
+mod platform;
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[path = "stub.rs"]
+mod platform;
 
 pub fn capabilities() -> Capabilities {
     platform::capabilities()

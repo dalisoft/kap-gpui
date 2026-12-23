@@ -1,0 +1,659 @@
+//! Recording through a child process (ffmpeg or gst-launch), shared by Linux and Windows.
+//!
+//! Every stretch between pauses is one MP4 segment made with the same encoder settings, so
+//! `stop` can join them without encoding again.
+
+use crate::Recording;
+use kap_core::{Error, Rect, Result};
+use std::{
+    collections::VecDeque,
+    ffi::OsString,
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex, mpsc},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+const START_TIMEOUT: Duration = Duration::from_secs(20);
+const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(15);
+const STDERR_LINES: usize = 20;
+
+/// Area to record in physical pixels, with the even sizes that yuv420p needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Region {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// `display` is the display in physical pixels, `crop` is logical and relative to it.
+pub(crate) fn physical_region(display: Region, scale: f64, crop: Option<Rect>) -> Result<Region> {
+    let crop = crop.unwrap_or(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: f64::from(display.width) / scale,
+        height: f64::from(display.height) / scale,
+    });
+    let edge = |value: f64, max: u32| (value * scale).round().clamp(0.0, f64::from(max)) as u32;
+    let left = edge(crop.x, display.width);
+    let top = edge(crop.y, display.height);
+    let width = edge(crop.x + crop.width, display.width).saturating_sub(left) & !1;
+    let height = edge(crop.y + crop.height, display.height).saturating_sub(top) & !1;
+    if width == 0 || height == 0 {
+        return Err(Error::other("the selected area is outside the display"));
+    }
+    Ok(Region {
+        x: display.x + left as i32,
+        y: display.y + top as i32,
+        width,
+        height,
+    })
+}
+
+/// Turns string literals and `String`s into process arguments.
+pub(crate) fn args<const N: usize>(values: [&str; N]) -> Vec<OsString> {
+    values.into_iter().map(OsString::from).collect()
+}
+
+/// Options before the inputs. The progress report is how we learn that frames arrive.
+pub(crate) fn ffmpeg_global_args() -> Vec<OsString> {
+    args([
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-nostats",
+        "-progress",
+        "pipe:1",
+        "-stats_period",
+        "0.1",
+        "-y",
+    ])
+}
+
+/// Fast, near-lossless intermediate. `zerolatency` keeps frames from waiting in the encoder, so
+/// the first one is reported right away. RGB is converted to BT.709 explicitly because swscale
+/// would otherwise use BT.601, which players show with shifted colors.
+pub(crate) fn ffmpeg_output_args(fps: u32, audio: bool, output: &Path) -> Vec<OsString> {
+    let fps = fps.to_string();
+    let mut result = args(["-map", "0:v:0"]);
+    if audio {
+        result.extend(args([
+            "-map",
+            "1:a:0",
+            // Fills the time before the microphone delivers, and any gaps, with silence.
+            "-af",
+            "aresample=async=1:min_hard_comp=0.3:first_pts=0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+        ]));
+    }
+    result.extend(args([
+        "-vf",
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,\
+         setparams=color_primaries=bt709:color_trc=bt709",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "zerolatency",
+        "-crf",
+        "12",
+        "-fps_mode",
+        "cfr",
+        "-r",
+        &fps,
+        "-f",
+        "mp4",
+    ]));
+    result.push(output.into());
+    result
+}
+
+fn concat_args(list: &Path, output: &Path) -> Vec<OsString> {
+    let mut result = args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+    ]);
+    result.push(list.into());
+    result.extend(args(["-map", "0", "-c", "copy"]));
+    result.push(output.into());
+    result
+}
+
+/// Names are relative to the list file, so paths never need escaping.
+fn concat_list(count: usize) -> String {
+    (0..count)
+        .map(|index| format!("file '{}'\n", segment_name(index)))
+        .collect()
+}
+
+fn segment_name(index: usize) -> String {
+    format!("segment-{index:03}.mp4")
+}
+
+/// True for a `-progress` line saying that at least one frame was written.
+pub(crate) fn ffmpeg_has_frame(line: &str) -> bool {
+    line.strip_prefix("frame=")
+        .and_then(|count| count.trim().parse::<u64>().ok())
+        .is_some_and(|count| count > 0)
+}
+
+/// How to ask the child to finalize its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// ffmpeg reads `q` from stdin.
+    Quit,
+    /// `gst-launch-1.0 -e` turns SIGINT into end of stream.
+    #[cfg(target_os = "linux")]
+    Interrupt,
+}
+
+pub(crate) struct Spec {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub stop: Stop,
+    /// Tells from a line on stdout that frames are being recorded.
+    pub is_ready: fn(&str) -> bool,
+    /// Stays open in the child under the same number.
+    #[cfg(target_os = "linux")]
+    pub fd: Option<std::os::fd::OwnedFd>,
+}
+
+impl Spec {
+    pub fn ffmpeg(program: &Path, args: Vec<OsString>) -> Self {
+        Self {
+            program: program.to_owned(),
+            args,
+            stop: Stop::Quit,
+            is_ready: ffmpeg_has_frame,
+            #[cfg(target_os = "linux")]
+            fd: None,
+        }
+    }
+}
+
+/// A running recorder. Dropping it kills the process.
+pub(crate) struct CaptureChild {
+    tool: String,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stop: Stop,
+    stderr: Arc<Mutex<VecDeque<String>>>,
+    stderr_reader: Option<JoinHandle<()>>,
+}
+
+impl CaptureChild {
+    /// Blocks until the child reports its first frame.
+    pub fn start(spec: Spec) -> Result<Self> {
+        let tool = tool_name(&spec.program);
+        let command = command(&spec.program, &spec.args, Stdio::piped());
+        #[cfg(target_os = "linux")]
+        let spawned = crate::platform::spawn(command, spec.fd);
+        #[cfg(target_os = "windows")]
+        let spawned = crate::platform::spawn(command);
+        let mut child = spawned.map_err(|source| Error::File {
+            path: spec.program,
+            source,
+        })?;
+
+        let (ready, on_ready) = mpsc::channel();
+        if let Some(stdout) = child.stdout.take() {
+            let is_ready = spec.is_ready;
+            std::thread::spawn(move || {
+                let mut ready = Some(ready);
+                // Keeps reading after the first frame, or the child would block on a full pipe.
+                for_each_line(stdout, |line| {
+                    if ready.is_some() && is_ready(line) {
+                        let _ = ready.take().map(|ready| ready.send(()));
+                    }
+                });
+            });
+        }
+        let stderr = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr_reader = child.stderr.take().map(|pipe| {
+            let stderr = stderr.clone();
+            std::thread::spawn(move || {
+                for_each_line(pipe, |line| {
+                    log::debug!("recorder: {line}");
+                    let mut tail = stderr.lock().unwrap_or_else(|error| error.into_inner());
+                    if tail.len() == STDERR_LINES {
+                        tail.pop_front();
+                    }
+                    tail.push_back(line.to_owned());
+                });
+            })
+        });
+        let mut this = Self {
+            tool,
+            stdin: child.stdin.take(),
+            child,
+            stop: spec.stop,
+            stderr,
+            stderr_reader,
+        };
+
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            match on_ready.recv_timeout(POLL) {
+                Ok(()) => return Ok(this),
+                // The reader ended without a frame, so the child is exiting.
+                Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(status) = this.child.try_wait()? {
+                return Err(this.error(status));
+            }
+            if Instant::now() > deadline {
+                return Err(this.kill("no frame arrived in time"));
+            }
+        }
+    }
+
+    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        Ok(self.child.try_wait()?)
+    }
+
+    /// Asks the child to finalize the file and waits for it.
+    pub fn finish(mut self) -> Result<()> {
+        if self.child.try_wait()?.is_none() {
+            match self.stop {
+                Stop::Quit => {
+                    // Fails when the child just exited; its status tells the rest.
+                    if let Some(mut stdin) = self.stdin.take() {
+                        let _ = stdin.write_all(b"q").and_then(|()| stdin.flush());
+                        self.stdin = Some(stdin);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                Stop::Interrupt => {
+                    // SAFETY: the child isn't reaped yet, so the pid is still ours.
+                    unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGINT) };
+                }
+            }
+        }
+        let deadline = Instant::now() + FINISH_TIMEOUT;
+        loop {
+            match self.child.try_wait()? {
+                Some(status) if status.success() => return Ok(()),
+                Some(status) => return Err(self.error(status)),
+                None if Instant::now() > deadline => {
+                    return Err(self.kill("the recording could not be finalized in time"));
+                }
+                None => std::thread::sleep(POLL),
+            }
+        }
+    }
+
+    /// Call after the child exited, so that its stderr is complete.
+    pub fn error(&mut self, status: ExitStatus) -> Error {
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
+        self.process_error(status.to_string())
+    }
+
+    fn kill(&mut self, reason: &str) -> Error {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.process_error(reason.to_owned())
+    }
+
+    fn process_error(&self, status: String) -> Error {
+        let tail = self
+            .stderr
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Error::Process {
+            tool: self.tool.clone(),
+            status,
+            stderr: Vec::from(tail.clone()).join("\n"),
+        }
+    }
+}
+
+impl Drop for CaptureChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn tool_name(program: &Path) -> String {
+    let name = program.file_name().unwrap_or(program.as_os_str());
+    let name = name.to_string_lossy();
+    name.strip_suffix(".exe").unwrap_or(&name).to_owned()
+}
+
+/// Lossy, because device names in messages may use any encoding.
+fn for_each_line(pipe: impl Read, mut handle: impl FnMut(&str)) {
+    let mut reader = BufReader::new(pipe);
+    let mut line = Vec::new();
+    while matches!(reader.read_until(b'\n', &mut line), Ok(count) if count > 0) {
+        handle(String::from_utf8_lossy(&line).trim_end());
+        line.clear();
+    }
+}
+
+/// Runs a tool to its end and returns its stdout.
+pub(crate) fn run(program: &Path, args: &[OsString]) -> Result<Vec<u8>> {
+    let command = command(program, args, Stdio::null());
+    #[cfg(target_os = "linux")]
+    let spawned = crate::platform::spawn(command, None);
+    #[cfg(target_os = "windows")]
+    let spawned = crate::platform::spawn(command);
+    output(program, spawned)
+}
+
+/// Like `run`, with `fd` open in the tool under the same number.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_with_fd(
+    program: &Path,
+    args: &[OsString],
+    fd: std::os::fd::OwnedFd,
+) -> Result<Vec<u8>> {
+    let command = command(program, args, Stdio::null());
+    output(program, crate::platform::spawn(command, Some(fd)))
+}
+
+fn command(program: &Path, args: &[OsString], stdin: Stdio) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn output(program: &Path, spawned: std::io::Result<Child>) -> Result<Vec<u8>> {
+    let output = spawned
+        .and_then(Child::wait_with_output)
+        .map_err(|source| Error::File {
+            path: program.to_owned(),
+            source,
+        })?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(Error::Process {
+            tool: tool_name(program),
+            status: output.status.to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        })
+    }
+}
+
+/// Starts recorders for one recording. Dropped when the recording ends, so it can hold whatever
+/// must stay open meanwhile.
+pub(crate) trait Source: Send {
+    fn start_segment(&mut self, output: &Path) -> Result<CaptureChild>;
+}
+
+enum State {
+    Recording(CaptureChild),
+    Paused,
+    /// The recorder exited by itself. The error waits here for `take_failure`.
+    Ended(Option<Error>),
+}
+
+pub(crate) struct SegmentedRecording {
+    source: Box<dyn Source>,
+    state: State,
+    /// Next to the output, so that moving the result there is only a rename. `None` once the
+    /// segments are lost. Removed on drop.
+    segments: Option<TempDir>,
+    count: usize,
+    ffmpeg: PathBuf,
+    output: PathBuf,
+}
+
+impl SegmentedRecording {
+    pub fn start(source: Box<dyn Source>, ffmpeg: PathBuf, output: PathBuf) -> Result<Self> {
+        let parent = match output.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let segments = tempfile::Builder::new()
+            .prefix(".kap-recording-")
+            .tempdir_in(parent)
+            .map_err(|source| Error::File {
+                path: parent.to_owned(),
+                source,
+            })?;
+        let mut this = Self {
+            source,
+            state: State::Paused,
+            segments: Some(segments),
+            count: 0,
+            ffmpeg,
+            output,
+        };
+        this.start_segment()?;
+        Ok(this)
+    }
+
+    fn start_segment(&mut self) -> Result<()> {
+        let path = self.segments_dir()?.join(segment_name(self.count));
+        match self.source.start_segment(&path) {
+            Ok(child) => {
+                self.state = State::Recording(child);
+                self.count += 1;
+                Ok(())
+            }
+            Err(error) => {
+                // Still paused: earlier segments can be saved, or resuming tried again.
+                let _ = std::fs::remove_file(path);
+                Err(error)
+            }
+        }
+    }
+
+    fn segments_dir(&self) -> Result<&Path> {
+        self.segments
+            .as_ref()
+            .map(TempDir::path)
+            .ok_or_else(|| Error::other("the recording ended unexpectedly"))
+    }
+
+    fn finish_segment(&mut self) -> Result<()> {
+        self.check_child()?;
+        if let State::Ended(error) = &mut self.state {
+            return Err(error
+                .take()
+                .unwrap_or_else(|| Error::other("the recording ended unexpectedly")));
+        }
+        match std::mem::replace(&mut self.state, State::Paused) {
+            State::Recording(child) => child.finish().inspect_err(|_| {
+                self.segments = None;
+                self.state = State::Ended(None);
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Notices a child that exited by itself.
+    fn check_child(&mut self) -> Result<()> {
+        if let State::Recording(child) = &mut self.state
+            && let Some(status) = child.try_wait()?
+        {
+            let error = child.error(status);
+            // After a clean exit, such as the desktop ending screen sharing, the segment is
+            // complete and `stop` can still save it.
+            if !status.success() {
+                self.segments = None;
+            }
+            self.state = State::Ended(Some(error));
+        }
+        Ok(())
+    }
+
+    fn save(&self) -> Result<()> {
+        let dir = self.segments_dir()?;
+        let is_mp4 = self
+            .output
+            .extension()
+            .is_none_or(|extension| extension.eq_ignore_ascii_case("mp4"));
+        let finished = if self.count == 1 && is_mp4 {
+            dir.join(segment_name(0))
+        } else {
+            let list = dir.join("segments.txt");
+            std::fs::write(&list, concat_list(self.count))?;
+            let mut joined = dir.join("joined");
+            joined.set_extension(self.output.extension().unwrap_or("mp4".as_ref()));
+            run(&self.ffmpeg, &concat_args(&list, &joined))?;
+            joined
+        };
+        std::fs::rename(finished, &self.output).map_err(|source| Error::File {
+            path: self.output.clone(),
+            source,
+        })
+    }
+}
+
+impl Recording for SegmentedRecording {
+    fn pause(&mut self) -> Result<()> {
+        self.finish_segment()
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        match self.state {
+            State::Paused => self.start_segment(),
+            State::Recording(_) => Ok(()),
+            State::Ended(_) => Err(Error::other("the recording ended unexpectedly")),
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        matches!(self.state, State::Paused)
+    }
+
+    fn take_failure(&mut self) -> Option<Error> {
+        if let Err(error) = self.check_child() {
+            return Some(error);
+        }
+        match &mut self.state {
+            State::Ended(error) => error.take(),
+            _ => None,
+        }
+    }
+
+    fn stop(mut self: Box<Self>) -> Result<PathBuf> {
+        self.check_child()?;
+        match &mut self.state {
+            // Nothing is left to save, so tell why if the caller doesn't know yet.
+            State::Ended(error) if self.segments.is_none() => {
+                return Err(error
+                    .take()
+                    .unwrap_or_else(|| Error::other("the recording ended unexpectedly")));
+            }
+            State::Ended(_) => {}
+            _ => self.finish_segment()?,
+        }
+        self.save()?;
+        Ok(self.output.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DISPLAY: Region = Region {
+        x: 1920,
+        y: -100,
+        width: 2561,
+        height: 1440,
+    };
+
+    #[test]
+    fn region_covers_the_display_with_even_sizes() {
+        let region = physical_region(DISPLAY, 1.0, None).unwrap();
+        assert_eq!(
+            region,
+            Region {
+                width: 2560,
+                ..DISPLAY
+            }
+        );
+        // Fractional scales must not lose a pixel to rounding.
+        for scale in [1.25, 1.5, 1.75, 2.0, 7.0 / 3.0] {
+            assert_eq!(physical_region(DISPLAY, scale, None).unwrap(), region);
+        }
+    }
+
+    #[test]
+    fn region_scales_and_clamps_the_crop() {
+        let crop = |x, y, width, height| {
+            Some(Rect {
+                x,
+                y,
+                width,
+                height,
+            })
+        };
+        assert_eq!(
+            physical_region(DISPLAY, 1.5, crop(10.0, 20.0, 101.0, 50.0)).unwrap(),
+            Region {
+                x: 1935,
+                y: -70,
+                width: 152,
+                height: 74
+            }
+        );
+        assert_eq!(
+            physical_region(DISPLAY, 1.0, crop(-10.0, 1400.0, 110.0, 500.0)).unwrap(),
+            Region {
+                x: 1920,
+                y: 1300,
+                width: 100,
+                height: 40
+            }
+        );
+        assert!(physical_region(DISPLAY, 1.0, crop(3000.0, 0.0, 10.0, 10.0)).is_err());
+        assert!(physical_region(DISPLAY, 1.0, crop(0.0, 0.0, 1.0, 1.0)).is_err());
+    }
+
+    #[test]
+    fn progress_reports_a_frame_only_once_there_is_one() {
+        assert!(!ffmpeg_has_frame("frame=0"));
+        assert!(ffmpeg_has_frame("frame=1"));
+        assert!(ffmpeg_has_frame("frame=   12"));
+        assert!(!ffmpeg_has_frame("fps=30.00"));
+        assert!(!ffmpeg_has_frame("progress=continue"));
+    }
+
+    #[test]
+    fn output_maps_audio_only_when_recorded() {
+        let silent = ffmpeg_output_args(60, false, Path::new("out.mp4"));
+        assert!(!silent.contains(&"-c:a".into()));
+        assert!(silent.windows(2).any(|pair| pair == ["-r", "60"]));
+        assert_eq!(silent.last().unwrap(), "out.mp4");
+        let audio = ffmpeg_output_args(60, true, Path::new("out.mp4"));
+        assert!(audio.windows(2).any(|pair| pair == ["-map", "1:a:0"]));
+    }
+
+    #[test]
+    fn concat_lists_segments_in_order() {
+        assert_eq!(
+            concat_list(2),
+            "file 'segment-000.mp4'\nfile 'segment-001.mp4'\n"
+        );
+        let args = concat_args(Path::new("list"), Path::new("out"));
+        assert!(args.windows(2).any(|pair| pair == ["-c", "copy"]));
+    }
+}
