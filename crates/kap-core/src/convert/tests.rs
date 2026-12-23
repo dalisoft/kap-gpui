@@ -388,6 +388,12 @@ fn seeking_changes_no_packet() {
 
 #[test]
 fn svt_replaces_a_missing_libaom() {
+    // Kap's own build has libaom instead; the fallback is for builds from elsewhere.
+    let encoders = ffmpeg::encoders(&software().ffmpeg).unwrap();
+    if !encoders.contains("libsvtav1") {
+        eprintln!("skipped: this ffmpeg has no SVT-AV1");
+        return;
+    }
     let options = &options(Format::Av1, "input@2x.mp4", (235, 131), (1.0, 3.0));
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("out.mp4");
