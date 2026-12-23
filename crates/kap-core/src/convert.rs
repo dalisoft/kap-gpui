@@ -1,8 +1,8 @@
 //! Exports recordings through FFmpeg.
 //!
 //! Software arguments are exactly those of Kap 3.x (`main/converters/h264.ts`): their size at a
-//! given quality is what people rely on. Only global options (logging, progress, overwriting) are
-//! added in front, which do not affect the output.
+//! given quality is what people rely on. Only global options (logging, progress, overwriting) and
+//! a coarse seek for trims are added in front, which do not affect the output.
 
 use crate::{
     CancelToken, ConversionOptions, Error, Format, Progress, Result, ffmpeg,
@@ -23,6 +23,8 @@ mod tests;
 pub type OnProgress<'a> = &'a (dyn Fn(Progress) + Send + Sync);
 
 const CONVERTING: &str = "Converting";
+/// Seconds decoded before a trim, so that audio decoders have settled when it starts.
+const PREROLL: f64 = 1.0;
 
 /// Converts into `output` and returns it. `options.edit_service` is ignored here; the exports
 /// layer runs the plugin first and passes its result as `options.input`.
@@ -70,6 +72,7 @@ pub fn run_ffmpeg(
 #[derive(Clone)]
 struct Tools {
     ffmpeg: PathBuf,
+    ffprobe: Option<PathBuf>,
     gifsicle: Option<PathBuf>,
     detected: Detected,
 }
@@ -87,6 +90,7 @@ impl Tools {
     fn find(detect: bool) -> Result<Self> {
         Ok(Self {
             ffmpeg: ffmpeg::ffmpeg_path()?,
+            ffprobe: ffmpeg::ffprobe_path().ok(),
             gifsicle: ffmpeg::gifsicle_path(),
             detected: if detect {
                 hw::detected().clone()
@@ -113,14 +117,27 @@ impl Tools {
             _ => None,
         };
         let partial = Partial::new(output)?;
+        // Formats that decode from the beginning and trim the output. H.264 seeks by itself. GIF
+        // keeps the arguments of Kap 3.x, whose palette covers the whole recording.
+        let trims = match options.format {
+            Format::Hevc | Format::Av1 | Format::Webm => needs_resize(options),
+            Format::Apng => options.should_crop,
+            Format::Mp4 | Format::Gif => false,
+        };
+        let seek = if trims {
+            self.seek(options, cancel)?
+        } else {
+            Vec::new()
+        };
         match options.format {
             Format::Gif => self.gif(options, settings, &partial.file, progress, cancel)?,
             Format::Webm | Format::Apng => {
-                let args = if options.format == Format::Webm {
+                let mut args = seek;
+                args.extend(if options.format == Format::Webm {
                     webm_args(options, &partial.file)
                 } else {
                     apng_args(options, settings.loop_exports, &partial.file)
-                };
+                });
                 self.own(&args, options, CONVERTING, progress, cancel)?;
             }
             Format::Mp4 | Format::Hevc | Format::Av1 => {
@@ -144,7 +161,9 @@ impl Tools {
                     cancel,
                     &|e| {
                         let encoder = e.map_or(Encoder::Software { libaom }, Encoder::Hardware);
-                        video_args(options, encoder, opus, &partial.file)
+                        let mut args = seek.clone();
+                        args.extend(video_args(options, encoder, opus, &partial.file));
+                        args
                     },
                 )?;
             }
@@ -172,6 +191,27 @@ impl Tools {
             args.clone()
         })?;
         partial.finish(cancel)
+    }
+
+    /// Input options that skip most of what an output trim would decode and drop.
+    ///
+    /// The clip keeps its original timestamps and `output_trim` still cuts it, so the export is the
+    /// same as without them, except for the random noise that AAC decoders fill in. Seeking to the
+    /// exact start instead moves the frame grid of `fps`.
+    fn seek(&self, options: &ConversionOptions, cancel: &CancelToken) -> Result<Vec<OsString>> {
+        let start = options.start - PREROLL;
+        let Some(ffprobe) = self.ffprobe.as_ref().filter(|_| start > 0.0) else {
+            return Ok(Vec::new());
+        };
+        let streams = match ffmpeg::indexed_streams(ffprobe, &options.input, cancel) {
+            Err(error) if error.is_canceled() => return Err(error),
+            Err(error) => {
+                log::warn!("Decoding from the beginning: {error}");
+                None
+            }
+            Ok(streams) => streams,
+        };
+        Ok(streams.map_or(Vec::new(), |streams| seek_args(start, streams)))
     }
 
     /// Hardware decoding and encoding, then hardware encoding alone, then all software. A source
@@ -415,6 +455,21 @@ fn output_trim(options: &ConversionOptions) -> Vec<OsString> {
         "-to",
         &options.end.to_string(),
     ])
+}
+
+/// Seeks to the keyframe before `start` without changing timestamps.
+///
+/// `-r` fills a gap at the start of a trim unless the file has a single stream and no `-itsoffset`.
+/// `-copyts` turns the filling off, so each kind of file needs its own way to stay as it was.
+fn seek_args(start: f64, streams: u32) -> Vec<OsString> {
+    let start = start.to_string();
+    let mut args = if streams == 1 {
+        list(&["-copyts", "-start_at_zero"])
+    } else {
+        list(&["-itsoffset", &start])
+    };
+    args.extend(list(&["-noaccurate_seek", "-ss", &start]));
+    args
 }
 
 /// H.264, H.265 and AV1.

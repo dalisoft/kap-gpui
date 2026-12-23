@@ -149,8 +149,11 @@ struct Output {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 struct Container {
     duration: Option<String>,
+    format_name: String,
+    nb_streams: u32,
 }
 
 #[derive(Default, Deserialize)]
@@ -225,6 +228,34 @@ fn parse(json: &str) -> Result<VideoInfo> {
             .iter()
             .any(|stream| stream.codec_type == "audio"),
     })
+}
+
+/// How many streams an MP4 or MOV file has; `None` for anything else. These files have an index of
+/// exact keyframe times. MPEG-TS and Matroska may not, and then seeking loses frames.
+pub(crate) fn indexed_streams(
+    ffprobe: &Path,
+    input: &Path,
+    cancel: &CancelToken,
+) -> Result<Option<u32>> {
+    let mut args: Vec<_> = ["-v", "error", "-of", "json", "-show_entries"]
+        .map(OsString::from)
+        .into();
+    args.push("format=format_name,nb_streams".into());
+    args.push(input.into());
+    let mut json = String::new();
+    run(
+        &Job {
+            tool: "ffprobe",
+            program: ffprobe,
+            args: &args,
+            timeout: Some(std::time::Duration::from_secs(15)),
+            cancel,
+        },
+        |line| json.push_str(line),
+    )?;
+    let format = serde_json::from_str::<Output>(&json)?.format;
+    let indexed = format.format_name.split(',').any(|name| name == "mp4");
+    Ok(indexed.then_some(format.nb_streams))
 }
 
 pub fn probe(path: &Path) -> Result<VideoInfo> {

@@ -218,6 +218,18 @@ fn hardware_arguments() {
 }
 
 #[test]
+fn seeking_depends_on_the_streams() {
+    assert_eq!(
+        joined(&seek_args(12.5, 1)),
+        "-copyts -start_at_zero -noaccurate_seek -ss 12.5"
+    );
+    assert_eq!(
+        joined(&seek_args(12.5, 2)),
+        "-itsoffset 12.5 -noaccurate_seek -ss 12.5"
+    );
+}
+
+#[test]
 fn progress_reports() {
     let mut tracker = Tracker::new(10.0);
     assert_eq!(tracker.line("out_time_us=N/A"), None);
@@ -292,6 +304,72 @@ fn containers_accept_the_audio() {
         assert_eq!(audio_codec(&bytes), audio);
         // FFmpeg states no duration for APNG; `probe` measures it.
         assert!((info.duration - 2.0).abs() < 0.25, "{info:?}");
+    }
+}
+
+/// Every packet with its time and checksum.
+fn packets(file: &[u8]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    fs::write(&path, file).unwrap();
+    let output = ffmpeg::command(ffmpeg::ffmpeg_path().unwrap())
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0", "-c", "copy", "-f", "framemd5", "-"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn seeking_changes_no_packet() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = |name: &str, extra: &[&str]| {
+        let file = dir.path().join(name);
+        // Uneven frame times with a gap at 5 s, like a recording of a mostly static screen.
+        let select = "select='gt(random(1),0.3)*not(between(t,4.9,5.4))'";
+        let status = ffmpeg::command(ffmpeg::ffmpeg_path().unwrap())
+            .args(["-v", "error", "-f", "lavfi"])
+            .args(["-i", "testsrc2=s=192x108:r=60", "-f", "lavfi"])
+            .args(["-i", "sine=b=4:r=48000", "-t", "8", "-vf", select])
+            .args(["-fps_mode", "passthrough", "-c:v", "libx264", "-g", "60"])
+            // The decoder fills PNS bands with random noise, different after every seek.
+            .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-aac_pns", "0"])
+            .args(extra)
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        file
+    };
+    let sound = make("sound.mp4", &[]);
+    let silent = make("silent.mp4", &["-an"]);
+    let matroska = make("sound.mkv", &[]);
+
+    let tools = software();
+    let mut plain = software();
+    plain.ffprobe = None;
+    for (input, args) in [
+        (&sound, "-itsoffset"),
+        (&silent, "-copyts"),
+        (&matroska, ""),
+    ] {
+        // One trim starts inside the gap.
+        for start in [3.3, 5.0] {
+            for format in [Format::Hevc, Format::Webm, Format::Apng] {
+                let options = ConversionOptions {
+                    input: input.clone(),
+                    fps: 25,
+                    ..options(format, "", (96, 54), (start, 6.7))
+                };
+                let seek = tools.seek(&options, &CancelToken::new()).unwrap();
+                assert!(joined(&seek).starts_with(args) && seek.is_empty() == args.is_empty());
+                let (_, expected, _) = export_with(&plain, &options);
+                let (_, actual, _) = export_with(&tools, &options);
+                assert_eq!(packets(&actual), packets(&expected), "{options:?}");
+            }
+        }
     }
 }
 
