@@ -1,10 +1,14 @@
 # Lints, tests and packages Kap, and releases it from main.
 #
-# As in the original Kap, the build-macos job lints, tests and makes Kap-x64.dmg and Kap-arm64.dmg on a Mac.
-# The others do the same on Linux and Windows, all at the same time.
+# lint -> test -> build-macos, build-linux and build-windows at the same time -> release
+#
+# The first two run on Linux, so that a mistake is found before the expensive computers start. The
+# Mac and Windows lint and test again, for the code that only they compile. As in the original Kap,
+# the Mac makes Kap-x64.dmg and Kap-arm64.dmg.
 #
 # The free plan has 30,000 credits a month. A Mac costs 200 of them per minute and Windows 40, so
-# these run on main only, and only when there is something to release. Linux checks every push.
+# the builds run on main only, and only when there is something to release. Every push is linted and
+# tested.
 # For changes that need no build at all, put [skip ci] in the commit message.
 #
 # Releases need a context named kap-gpui-release with a GITHUB_TOKEN that may write the contents of
@@ -16,6 +20,15 @@ x-env: &env
   RELEASE_ME: bc92f9b71f68f0cf2d81f0807247f471a39d113c
   # Remove --pre-release when the app is ready for everyone.
   RELEASE_OPTIONS: --pre-release
+
+x-linux: &linux
+  # The oldest supported Ubuntu, so that the packages run on it too.
+  machine: { image: "ubuntu-2204:current" }
+  resource_class: large
+
+x-linux-packages: &linux-packages |
+  sudo apt-get install -y --no-install-recommends git curl make ninja-build nasm perl python3 \
+    gcc g++ binutils libva-dev libdrm-dev libpulse-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-shape0-dev
 
 commands:
   fetch-release-me:
@@ -32,15 +45,22 @@ commands:
       - run:
           name: Stop unless there is something to release
           command: if [ ! -s next-version ]; then circleci-agent step halt; fi
-  set-up:
-    description: Installs Rust, sets the version and gets ffmpeg and gifsicle
+  linux-libraries:
+    steps:
+      - run:
+          name: Install libraries
+          command: |
+            # It asks which services to restart after each installation, and waits for an answer.
+            sudo apt-get purge -y needrestart
+            echo 'debconf debconf/frontend select Noninteractive' | sudo debconf-set-selections
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends pkg-config cmake clang libclang-dev mold \
+              libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev \
+              libfontconfig-dev libfreetype-dev libasound2-dev libvulkan1 mesa-vulkan-drivers xvfb
+  install-rust:
+    description: Installs Rust and sets the version
     parameters:
       exe: { type: string, default: "" }
-      # Runs the build of ffmpeg, which on Windows needs the shell of MSYS2.
-      shell: { type: string, default: bash }
-      packages: { type: string }
-      # Whether this is an Apple silicon Mac, which builds for Intel too.
-      apple: { type: boolean, default: false }
     steps:
       - run:
           name: Install Rust
@@ -67,12 +87,25 @@ commands:
             if [ -s next-version ]; then scripts/set-version.sh "$(cat next-version)"; fi
             # It helps repeated builds of the same files only, and takes much space in the cache.
             echo 'export CARGO_INCREMENTAL=0' >>"$BASH_ENV"
-      # Each job has caches of its own. A cache never changes, so each is saved as soon as it is complete.
+  set-up:
+    description: Installs Rust, sets the version and gets ffmpeg and gifsicle
+    parameters:
+      exe: { type: string, default: "" }
+      # The job that the cache of ffmpeg is named after. The jobs on Linux share theirs.
+      cache: { type: string, default: build-linux }
+      # Runs the build of ffmpeg, which on Windows needs the shell of MSYS2.
+      shell: { type: string, default: bash }
+      packages: { type: string }
+      # Whether this is an Apple silicon Mac, which builds for Intel too.
+      apple: { type: boolean, default: false }
+    steps:
+      - install-rust: { exe: << parameters.exe >> }
+      # A cache never changes, so each is saved as soon as it is complete.
       - restore_cache:
           name: Restore ffmpeg and gifsicle
           keys:
-            - 'tools-v2-{{ .Environment.CIRCLE_JOB }}-all-{{ checksum "target/tools-key" }}'
-            - 'tools-v2-{{ .Environment.CIRCLE_JOB }}-aarch64-{{ checksum "target/tools-key" }}'
+            - 'tools-v2-<< parameters.cache >>-all-{{ checksum "target/tools-key" }}'
+            - 'tools-v2-<< parameters.cache >>-aarch64-{{ checksum "target/tools-key" }}'
       - run:
           name: Install what the build of ffmpeg needs
           no_output_timeout: 20m
@@ -84,7 +117,7 @@ commands:
           steps:
             - get-tools: { arch: aarch64, shell: << parameters.shell >> }
             - save_cache:
-                key: 'tools-v2-{{ .Environment.CIRCLE_JOB }}-aarch64-{{ checksum "target/tools-key" }}'
+                key: 'tools-v2-<< parameters.cache >>-aarch64-{{ checksum "target/tools-key" }}'
                 paths: [target/kap-tools]
       - get-tools: { arch: x86_64, shell: << parameters.shell >> }
       - run:
@@ -100,7 +133,7 @@ commands:
               echo "export KAP_GIFSICLE='$dir/gifsicle<< parameters.exe >>'"
             } >>"$BASH_ENV"
       - save_cache:
-          key: 'tools-v2-{{ .Environment.CIRCLE_JOB }}-all-{{ checksum "target/tools-key" }}'
+          key: 'tools-v2-<< parameters.cache >>-all-{{ checksum "target/tools-key" }}'
           paths: [target/kap-tools]
   get-tools:
     parameters:
@@ -116,26 +149,37 @@ commands:
             << parameters.shell >> scripts/fetch-tools.sh target/tools/<< parameters.arch >> "" << parameters.arch >>
   check:
     parameters:
+      lint: { type: boolean, default: true }
+      test: { type: boolean, default: true }
       run: { type: string, default: "" }
     steps:
       - restore_cache:
-          name: Restore the compiled code for the tests
+          name: Restore the compiled code
           keys: ['check-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}']
-      - run:
-          name: Lint
-          no_output_timeout: 30m
-          command: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run:
-          name: Compile the tests
-          no_output_timeout: 30m
-          command: cargo test --workspace --locked --no-run
+      - when:
+          condition: << parameters.lint >>
+          steps:
+            - run:
+                name: Lint
+                no_output_timeout: 30m
+                command: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - when:
+          condition: << parameters.test >>
+          steps:
+            - run:
+                name: Compile the tests
+                no_output_timeout: 30m
+                command: cargo test --workspace --locked --no-run
       - save_cache:
           key: 'check-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}'
           paths: [~/.cargo/registry/cache, ~/.cargo/registry/index, ~/.cargo/git/db, target/debug]
-      - run:
-          name: Test
-          no_output_timeout: 30m
-          command: << parameters.run >> cargo test --workspace --locked
+      - when:
+          condition: << parameters.test >>
+          steps:
+            - run:
+                name: Test
+                no_output_timeout: 30m
+                command: << parameters.run >> cargo test --workspace --locked
   package:
     parameters:
       targets: { type: string }
@@ -157,6 +201,9 @@ commands:
           key: 'package-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}'
           # Those of the other systems don't exist, which is only a warning.
           paths:
+            - ~/.cargo/registry/cache
+            - ~/.cargo/registry/index
+            - ~/.cargo/git/db
             - target/release
             - target/aarch64-apple-darwin
             - target/x86_64-apple-darwin
@@ -187,6 +234,25 @@ jobs:
             echo "Next release: $(cat next-version)"
       - persist_to_workspace: { root: ., paths: [next-version] }
 
+  lint:
+    <<: *linux
+    steps:
+      - checkout
+      - linux-libraries
+      - install-rust
+      - run:
+          name: Check the format
+          command: cargo fmt --all --check
+      - check: { test: false }
+
+  test:
+    <<: *linux
+    steps:
+      - checkout
+      - linux-libraries
+      - set-up: { packages: *linux-packages }
+      - check: { lint: false, run: xvfb-run -a }
+
   build-macos:
     macos: { xcode: "26.6" }
     resource_class: m4pro.medium
@@ -199,6 +265,7 @@ jobs:
             export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
             brew install cmake ninja pkgconf nasm
           apple: true
+          cache: build-macos
       - check
       - package: { targets: aarch64-apple-darwin x86_64-apple-darwin }
       - run: mv packages/*-x86_64.dmg packages/Kap-x64.dmg
@@ -209,33 +276,12 @@ jobs:
           path: packages/Kap-arm64.dmg
 
   build-linux:
-    # The oldest supported Ubuntu, so that the packages run on it too.
-    machine: { image: "ubuntu-2204:current" }
-    resource_class: large
+    <<: *linux
     steps:
       - checkout
-      - attach_workspace: { at: . }
-      - run:
-          name: Install libraries
-          command: |
-            # It asks which services to restart after each installation, and waits for an answer.
-            sudo apt-get purge -y needrestart
-            echo 'debconf debconf/frontend select Noninteractive' | sudo debconf-set-selections
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends pkg-config cmake clang libclang-dev mold \
-              libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev \
-              libfontconfig-dev libfreetype-dev libasound2-dev libvulkan1 mesa-vulkan-drivers xvfb
-      - set-up:
-          packages: |
-            sudo apt-get install -y --no-install-recommends git curl make ninja-build nasm perl python3 \
-              gcc g++ binutils libva-dev libdrm-dev libpulse-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-shape0-dev
-      - run:
-          name: Check the format
-          command: cargo fmt --all --check
-      - check: { run: xvfb-run -a }
-      - run:
-          name: Stop unless there is something to release
-          command: if [ ! -s next-version ]; then circleci-agent step halt; fi
+      - halt-without-release
+      - linux-libraries
+      - set-up: { packages: *linux-packages }
       - package: { targets: x86_64-unknown-linux-gnu }
       - store_artifacts: { path: packages }
 
@@ -248,6 +294,7 @@ jobs:
       - halt-without-release
       - set-up:
           exe: .exe
+          cache: build-windows
           # Its profile changes the folder, so go back to the project before running the script.
           shell: MSYSTEM=UCRT64 /c/tools/msys64/usr/bin/bash.exe -lc 'cd "$0" && exec bash "$@"' "$PWD"
           packages: |
@@ -294,9 +341,11 @@ workflows:
   build:
     jobs:
       - version
-      - build-macos: { requires: [version], filters: { branches: { only: main } } }
-      - build-linux: { requires: [version] }
-      - build-windows: { requires: [version], filters: { branches: { only: main } } }
+      - lint
+      - test: { requires: [lint] }
+      - build-macos: { requires: [version, test], filters: { branches: { only: main } } }
+      - build-linux: { requires: [version, test], filters: { branches: { only: main } } }
+      - build-windows: { requires: [version, test], filters: { branches: { only: main } } }
       - release:
           requires: [build-macos, build-linux, build-windows]
           context: kap-gpui-release
