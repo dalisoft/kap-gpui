@@ -139,6 +139,19 @@ pub fn to_local(rect: Rect, display: Rect) -> Option<Rect> {
     })
 }
 
+/// The rectangle whose edges lie on the device pixels that are recorded, still in logical pixels.
+/// Changes nothing at whole-number scales.
+pub fn on_pixels(rect: Rect, scale: f64) -> Rect {
+    let snap = |value: f64| (value * scale).round() / scale;
+    let (x, y) = (snap(rect.x), snap(rect.y));
+    Rect {
+        x,
+        y,
+        width: snap(rect.x + rect.width) - x,
+        height: snap(rect.y + rect.height) - y,
+    }
+}
+
 /// Position after dragging something of `size` by a pointer delta without leaving the screen.
 pub fn slide(from: Pos, delta: Pos, size: Area, screen: Area) -> Pos {
     pos(
@@ -550,6 +563,23 @@ mod tests {
         let mut selection = Selection::new(SCREEN);
         selection.set(area);
         selection
+    }
+
+    #[test]
+    fn edges_lie_on_recorded_pixels() {
+        let rect = Rect {
+            x: 133.,
+            y: 134.,
+            width: 201.,
+            height: 199.,
+        };
+        assert_eq!(on_pixels(rect, 1.), rect);
+        assert_eq!(on_pixels(rect, 2.), rect);
+        let snapped = on_pixels(rect, 1.5);
+        let pixels = |value: f64| (value * 1.5 * 1000.).round() / 1000.;
+        assert_eq!((pixels(snapped.x), pixels(snapped.y)), (200., 201.));
+        assert_eq!(pixels(snapped.x + snapped.width), 501.);
+        assert_eq!(pixels(snapped.y + snapped.height), 500.);
     }
 
     #[test]

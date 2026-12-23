@@ -2,13 +2,13 @@
 use crate::{
     capture_backend::{self, Backend},
     cropper::{self, geometry},
-    dialog, editor, exports, host,
+    dialog, editor, exports, host, services,
     state::{self, AppState},
 };
 use gpui::{App, AppContext as _, AsyncApp, Entity, FutureExt as _, Global, Task};
 use kap_capture::{Permission, Recording};
 use kap_core::{CaptureOptions, Error, Rect, Result, history::ActiveRecording};
-use kap_plugins::{PluginManager, RecordHook, ServiceKind};
+use kap_plugins::{PluginManager, RecordHook};
 use std::{
     path::PathBuf,
     sync::{
@@ -334,6 +334,11 @@ fn display_id(target: Target, backend: &dyn Backend) -> Result<u64> {
     if cfg!(target_os = "macos") || displays.is_empty() {
         return Ok(target.display_id);
     }
+    // The portal's window doesn't choose a display; the desktop asks for one.
+    if target.display == Rect::default() {
+        let primary = displays.iter().find(|display| display.is_primary);
+        return Ok(primary.unwrap_or(&displays[0]).id);
+    }
     geometry::best_overlap(
         target.display,
         displays.iter().map(|display| display.bounds),
@@ -648,29 +653,18 @@ pub fn set_repairing(repairing: bool, cx: &mut App) {
     Recorder::global(cx).update(cx, |recorder, _| recorder.repairing = repairing);
 }
 
-/// Settings store services as `plugin/service`. Both parts may contain slashes, so whole ids are
-/// compared instead of splitting them.
 fn enabled_services(plugins: &PluginManager, enabled: &[String]) -> Vec<Service> {
     if enabled.is_empty() {
         return Vec::new();
     }
-    plugins
-        .installed()
+    services::list(plugins.installed())
         .into_iter()
-        .filter(|plugin| plugin.problem.is_none())
-        .flat_map(|plugin| {
-            let name = plugin.name;
-            plugin
-                .services
-                .into_iter()
-                .filter(|service| service.kind == ServiceKind::Record)
-                .map(move |service| Service {
-                    plugin: name.clone(),
-                    title: service.title,
-                    state: serde_json::json!({}),
-                })
+        .map(|service| Service {
+            plugin: service.plugin,
+            title: service.title,
+            state: serde_json::json!({}),
         })
-        .filter(|service| enabled.contains(&format!("{}/{}", service.plugin, service.title)))
+        .filter(|service| enabled.contains(&services::id(&service.plugin, &service.title)))
         .filter(|service| plugins.is_configured(&service.plugin, &service.title))
         .collect()
 }

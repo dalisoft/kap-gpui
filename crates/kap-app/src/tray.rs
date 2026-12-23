@@ -3,17 +3,21 @@ use crate::{
     commands::{self, Command, Entry},
     cropper,
     recorder::{self, Phase, Recorder},
+    services,
     state::AppState,
 };
 use async_channel::Sender;
-use gpui::App;
+use gpui::{App, Global};
 use std::{cell::RefCell, rc::Rc};
 
 enum Event {
     /// Left click, or whatever the desktop uses to activate the icon.
     Click,
-    /// The pointer reached the icon, so its menu may open next.
+    /// The menu is about to open, or the pointer reached the icon.
     Hover,
+    /// A panel that shows the icon appeared or went away.
+    #[cfg(target_os = "linux")]
+    Available(bool),
     Run(Command),
 }
 
@@ -72,6 +76,16 @@ struct Tray {
     menu: Vec<Entry>,
 }
 
+/// Whether the desktop shows the icon. Assumed until it turns out to be wrong.
+struct Available(bool);
+impl Global for Available {}
+
+/// False where Kap has to be reachable without its icon.
+pub fn is_available(cx: &App) -> bool {
+    cx.try_global::<Available>()
+        .is_some_and(|available| available.0)
+}
+
 pub fn init(cx: &mut App) {
     let (sender, events) = async_channel::unbounded();
     let menu = commands::tray_menu(cx);
@@ -80,6 +94,7 @@ pub fn init(cx: &mut App) {
         // Shortcuts and a second launch still open the cropper.
         Err(error) => return log::error!("Could not create the tray icon: {error}"),
     };
+    cx.set_global(Available(true));
     cx.spawn(async move |cx| {
         while let Ok(event) = events.recv().await {
             cx.update(|cx| handle(event, cx));
@@ -96,6 +111,7 @@ pub fn init(cx: &mut App) {
     let state = AppState::global(cx);
     let (settings, history) = (state.settings.clone(), state.history.clone());
     let (recorder, microphones) = (Recorder::global(cx), commands::microphones(cx));
+    let services = services::known(cx);
     cx.observe(&settings, {
         let refresh = refresh.clone();
         move |_, cx| refresh(cx)
@@ -111,13 +127,27 @@ pub fn init(cx: &mut App) {
         move |_, cx| refresh(cx)
     })
     .detach();
+    cx.observe(&services, {
+        let refresh = refresh.clone();
+        move |_, cx| refresh(cx)
+    })
+    .detach();
     cx.observe(&recorder, move |_, cx| refresh(cx)).detach();
 }
 
 fn handle(event: Event, cx: &mut App) {
     match event {
         Event::Run(command) => commands::run(command, cx),
-        Event::Hover => commands::refresh_microphones(cx),
+        Event::Hover => commands::refresh(cx),
+        #[cfg(target_os = "linux")]
+        Event::Available(available) => {
+            if available {
+                log::info!("The desktop shows Kap's tray icon now");
+            } else {
+                log::warn!("This desktop has no tray for Kap. Start Kap again to get back to it.");
+            }
+            cx.set_global(Available(available));
+        }
         Event::Click => match recorder::phase(cx) {
             Phase::Idle => cropper::toggle(cx),
             Phase::Recording => recorder::stop(cx),
@@ -314,7 +344,7 @@ mod platform {
 mod platform {
     use super::*;
     use ksni::{
-        MenuItem,
+        MenuItem, OfflineReason,
         blocking::TrayMethods as _,
         menu::{CheckmarkItem, StandardItem, SubMenu},
     };
@@ -339,7 +369,7 @@ mod platform {
             let item = Item {
                 pixmap: pixmap(glyph),
                 entries: entries.to_vec(),
-                events,
+                events: events.clone(),
             };
             let (updates, receiver) = std::sync::mpsc::channel();
             std::thread::Builder::new()
@@ -349,7 +379,9 @@ mod platform {
                     let handle = match item.assume_sni_available(true).spawn() {
                         Ok(handle) => handle,
                         Err(error) => {
-                            return log::error!("This desktop has no tray for Kap: {error}");
+                            log::error!("Could not add the tray icon: {error}");
+                            let _ = events.try_send(Event::Available(false));
+                            return;
                         }
                     };
                     for update in receiver {
@@ -420,6 +452,17 @@ mod platform {
         }
         fn menu(&self) -> Vec<MenuItem<Self>> {
             build(&self.entries)
+        }
+        fn menu_about_to_show(&mut self) {
+            let _ = self.events.try_send(Event::Hover);
+        }
+        fn watcher_online(&self) {
+            let _ = self.events.try_send(Event::Available(true));
+        }
+        fn watcher_offline(&self, _: OfflineReason) -> bool {
+            let _ = self.events.try_send(Event::Available(false));
+            // Keeps waiting for a panel.
+            true
         }
     }
 

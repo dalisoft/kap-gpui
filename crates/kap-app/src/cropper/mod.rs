@@ -1,6 +1,7 @@
 //! Choosing what to record: an overlay on every display, or a small window where the desktop
 //! only offers its own picker.
 mod action_bar;
+pub mod controls;
 pub mod geometry;
 mod overlay;
 mod portal;
@@ -14,14 +15,15 @@ use crate::{
 };
 use geometry::{best_overlap, to_local};
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Global, PlatformDisplay, Styled as _,
-    Subscription, Task, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    AnyWindowHandle, App, AppContext as _, Bounds, DisplayId, Entity, Global, RenderImage,
+    Styled as _, Subscription, Task, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, point, px, size,
 };
 use gpui_component::Root;
 use kap_capture::WindowInfo;
 use kap_core::Rect;
 use overlay::Overlay;
-use std::{rc::Rc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 /// State shared by the overlays of all displays.
 struct Session {
@@ -94,6 +96,13 @@ pub fn toggle(cx: &mut App) {
 
 /// Opens the selection overlay unless something is being recorded. Needs no permission.
 pub fn open(cx: &mut App) {
+    // Wayland neither places windows nor lets them cover a display.
+    let overlays =
+        kap_capture::capabilities().region_selection && cx.compositor_name() != "Wayland";
+    open_with(overlays, cx);
+}
+
+fn open_with(overlays: bool, cx: &mut App) {
     if recorder::phase(cx) != Phase::Idle {
         return;
     }
@@ -103,7 +112,7 @@ pub fn open(cx: &mut App) {
         focus(window, cx);
         return;
     }
-    crate::commands::refresh_microphones(cx);
+    crate::commands::refresh(cx);
     let subscriptions = vec![
         cx.observe(&Recorder::global(cx), |_, cx| follow_recorder(cx)),
         cx.on_window_closed(|cx, id| {
@@ -121,7 +130,6 @@ pub fn open(cx: &mut App) {
             }
         }),
     ];
-    let overlays = kap_capture::capabilities().region_selection;
     let session = cx.new(|cx| Session {
         active: if overlays { first_display(cx) } else { 0 },
         picking: None,
@@ -158,18 +166,45 @@ fn rect_of(bounds: Bounds<gpui::Pixels>) -> Rect {
     }
 }
 
-fn id_of(display: &Rc<dyn PlatformDisplay>) -> u64 {
-    display.id().into()
+/// Something an overlay can cover.
+struct Screen {
+    id: u64,
+    /// GPUI's display, which may span several of these.
+    display: DisplayId,
+    bounds: Rect,
+}
+
+fn screens(cx: &App) -> Vec<Screen> {
+    let mut screens = Vec::new();
+    for display in cx.displays() {
+        let (id, bounds) = (display.id(), rect_of(display.bounds()));
+        let mut monitors = native::monitors(bounds);
+        if monitors.is_empty() {
+            monitors.push((id.into(), bounds));
+        }
+        screens.extend(monitors.into_iter().map(|(monitor, bounds)| Screen {
+            id: monitor,
+            display: id,
+            bounds,
+        }));
+    }
+    screens
 }
 
 /// The display with the pointer, or the primary one.
 fn first_display(cx: &App) -> u64 {
     let pointer = native::pointer_display();
-    cx.displays()
+    let primary = cx.primary_display().map(|display| display.id());
+    let screens = screens(cx);
+    screens
         .iter()
-        .map(id_of)
-        .find(|id| Some(*id) == pointer)
-        .or_else(|| cx.primary_display().map(|display| id_of(&display)))
+        .find(|screen| Some(screen.id) == pointer)
+        .or_else(|| {
+            screens
+                .iter()
+                .find(|screen| Some(screen.display) == primary)
+        })
+        .map(|screen| screen.id)
         .unwrap_or_default()
 }
 
@@ -183,10 +218,18 @@ fn global_bounds(id: u64, bounds: Rect, known: &[kap_capture::Display]) -> Rect 
 }
 
 fn open_overlays(session: Entity<Session>, cx: &mut App) -> Vec<Task<()>> {
-    let mut tasks: Vec<_> = cx
-        .displays()
+    // Before any overlay could be part of the picture.
+    let screens: Vec<_> = screens(cx)
         .into_iter()
-        .map(|display| open_overlay(display, session.clone(), cx))
+        .map(|screen| {
+            let backdrop = native::backdrop(screen.id)
+                .map(|picture| Arc::new(RenderImage::new([image::Frame::new(picture)])));
+            (screen, backdrop)
+        })
+        .collect();
+    let mut tasks: Vec<_> = screens
+        .into_iter()
+        .map(|(screen, backdrop)| open_overlay(screen, backdrop, session.clone(), cx))
         .collect();
     // Global positions are needed to match windows and may take a moment to get.
     let listed = cx.background_spawn(async { kap_capture::displays() });
@@ -204,15 +247,22 @@ fn open_overlays(session: Entity<Session>, cx: &mut App) -> Vec<Task<()>> {
 }
 
 fn open_overlay(
-    display: Rc<dyn PlatformDisplay>,
+    screen: Screen,
+    backdrop: Option<Arc<RenderImage>>,
     session: Entity<Session>,
     cx: &mut App,
 ) -> Task<()> {
-    let id = id_of(&display);
-    let bounds = display.bounds();
+    let Screen {
+        id,
+        display,
+        bounds,
+    } = screen;
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        display_id: Some(display.id()),
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(bounds.x as f32), px(bounds.y as f32)),
+            size: size(px(bounds.width as f32), px(bounds.height as f32)),
+        })),
+        display_id: Some(display),
         titlebar: None,
         kind: WindowKind::PopUp,
         window_background: WindowBackgroundAppearance::Transparent,
@@ -227,8 +277,7 @@ fn open_overlay(
     let opened = cx.open_window(options, {
         let session = session.clone();
         move |window, cx| {
-            let bounds = rect_of(bounds);
-            let view = cx.new(|cx| Overlay::new(id, bounds, session, window, cx));
+            let view = cx.new(|cx| Overlay::new(id, bounds, backdrop, session, window, cx));
             let handle = window.window_handle();
             if let Some(open) = current_mut(cx) {
                 open.overlays.push(OpenOverlay {

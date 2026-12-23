@@ -1,5 +1,10 @@
 //! Files and `kap://` URLs from the command line, the OS and other launches.
-use crate::{cropper, editor, preferences, state::AppState};
+use crate::{
+    cropper, editor, preferences,
+    recorder::{self, Phase},
+    state::AppState,
+    tray,
+};
 use gpui::App;
 use std::path::{Path, PathBuf};
 
@@ -93,14 +98,26 @@ pub fn launch_arguments() -> Vec<String> {
         .collect()
 }
 
-/// Opens everything Kap understands. A launch without arguments shows the cropper.
+/// Opens everything Kap understands. A launch without arguments shows the cropper, or how to stop
+/// the recording when there is no tray for that.
 pub fn open(arguments: &[String], cx: &mut App) {
     if arguments.is_empty() {
-        cropper::open(cx);
+        if recorder::phase(cx) != Phase::Idle && !tray::is_available(cx) {
+            cropper::controls::show(cx);
+        } else {
+            cropper::open(cx);
+        }
     }
     for argument in arguments {
         match parse(argument) {
-            Some(Target::Video(path)) => editor::open(path, None, cx),
+            Some(Target::Video(path)) => {
+                log::info!("Opening {}", path.display());
+                // It would cover the editor. While recording it can't, and marks the area.
+                if recorder::phase(cx) == Phase::Idle {
+                    cropper::close(cx);
+                }
+                editor::open(path, None, cx);
+            }
             Some(Target::Plugin { name, rest }) => {
                 AppState::global(cx).plugins.deep_link(&name, &rest);
             }
