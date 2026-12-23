@@ -10,7 +10,11 @@ use std::{
     io::{self, Read, Write},
     path::PathBuf,
     process::{Command, ExitStatus, Stdio},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -271,10 +275,21 @@ fn forward(
     });
 }
 
+/// Most that `spawnSync` keeps of each output stream, as it holds all of it in memory.
+const MAX_OUTPUT: u64 = 256 * 1024 * 1024;
+
 pub struct Output {
     pub status: String,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+}
+
+/// Node's error for more output than it keeps.
+fn too_much_output() -> io::Error {
+    #[cfg(unix)]
+    return io::Error::from_raw_os_error(libc::ENOBUFS);
+    #[cfg(not(unix))]
+    return io::Error::other("the output is too large");
 }
 
 /// Runs a child to its end. `timeout` is in milliseconds, 0 for none.
@@ -292,12 +307,18 @@ pub fn run(
     {
         thread::spawn(move || stdin.write_all(&input));
     }
+    let overflow = Arc::new(AtomicBool::new(false));
     let collect = |stream: Option<Box<dyn Read + Send>>| {
         let (sender, result) = mpsc::channel();
+        let overflow = overflow.clone();
         thread::spawn(move || {
             let mut output = Vec::new();
-            if let Some(mut stream) = stream {
-                let _ = stream.read_to_end(&mut output);
+            if let Some(stream) = stream {
+                let _ = stream.take(MAX_OUTPUT + 1).read_to_end(&mut output);
+                if output.len() as u64 > MAX_OUTPUT {
+                    overflow.store(true, Ordering::Relaxed);
+                    output = Vec::new();
+                }
             }
             let _ = sender.send(output);
         });
@@ -305,29 +326,35 @@ pub fn run(
     };
     let stdout = collect(child.take_stdout().map(|s| Box::new(s) as _));
     let stderr = collect(child.take_stderr().map(|s| Box::new(s) as _));
+    let expired = || timeout > 0.0 && started.elapsed().as_secs_f64() * 1000.0 >= timeout;
     let mut timed_out = false;
     let exit = loop {
         if let Some(exit) = child.wait_timeout(Duration::from_millis(20))? {
             break exit;
         }
-        timed_out = timeout > 0.0 && started.elapsed().as_secs_f64() * 1000.0 >= timeout;
-        if timed_out || canceled() {
+        timed_out = expired();
+        if timed_out || canceled() || overflow.load(Ordering::Relaxed) {
             kill_group(&child);
             break child.wait()?;
         }
     };
     let (code, signal) = status(exit);
-    // A background grandchild may keep the pipes open, so don't wait for it forever.
-    let read = |result: mpsc::Receiver<Vec<u8>>| {
+    // A background grandchild may keep the pipes open, so don't wait past the timeout for it.
+    let mut read = |result: mpsc::Receiver<Vec<u8>>| {
         loop {
             match result.recv_timeout(Duration::from_millis(50)) {
                 Ok(output) => return output,
-                Err(mpsc::RecvTimeoutError::Timeout) if !timed_out && !canceled() => {}
+                Err(mpsc::RecvTimeoutError::Timeout) if !timed_out && !canceled() => {
+                    timed_out = expired();
+                }
                 Err(_) => return Vec::new(),
             }
         }
     };
     let (stdout, stderr) = (read(stdout), read(stderr));
+    if overflow.load(Ordering::Relaxed) {
+        return Err(too_much_output());
+    }
     Ok(Output {
         status: serde_json::json!({
             "pid": child.id(), "code": code, "signal": signal, "timedOut": timed_out,

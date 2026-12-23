@@ -782,3 +782,21 @@ fn child_processes() {
     std::thread::sleep(Duration::from_millis(1200));
     assert!(!marker.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn sync_children_keep_their_limits() {
+    let started = Instant::now();
+    check(
+        r#"
+        const {spawnSync} = require('child_process');
+        // The shell exits at once, but what it leaves behind keeps the pipes open.
+        const held = spawnSync('/bin/sh', ['-c', 'sleep 20 & echo hi'], {timeout: 200});
+        assert.strictEqual(held.error.code, 'ETIMEDOUT');
+        const flood = spawnSync('/usr/bin/head', ['-c', String(300 * 1024 * 1024), '/dev/zero']);
+        assert.strictEqual(flood.error.code, 'ENOBUFS');
+        assert.strictEqual(flood.stdout, null);
+        "#,
+    );
+    assert!(started.elapsed() < Duration::from_secs(15));
+}

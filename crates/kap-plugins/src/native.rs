@@ -62,6 +62,7 @@ fn describe(error: &io::Error) -> (&'static str, i32, &'static str) {
     #[cfg(unix)]
     match error.raw_os_error() {
         Some(libc::EPERM) => return ("EPERM", 1, "operation not permitted"),
+        Some(libc::ENOBUFS) => return ("ENOBUFS", 105, "no buffer space available"),
         Some(libc::ELOOP) => return ("ELOOP", 40, "too many symbolic links encountered"),
         Some(libc::EMFILE) => return ("EMFILE", 24, "too many open files"),
         Some(libc::EBADF) => return ("EBADF", 9, "bad file descriptor"),
