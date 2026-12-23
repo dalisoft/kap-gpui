@@ -8,9 +8,6 @@ use gpui::{
 use gpui_component::{Root, Theme};
 use std::collections::HashMap;
 
-/// Height of the strip that macOS windows keep free for the traffic lights.
-pub const TITLE_HEIGHT: Pixels = px(36.);
-
 #[derive(Default)]
 struct Windows(HashMap<SharedString, Slot>);
 

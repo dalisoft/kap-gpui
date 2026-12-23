@@ -281,9 +281,12 @@ impl Editor {
         match &self.showing {
             Showing::Conversion(conversion) => {
                 window.focus(&conversion.focus_handle(cx), cx);
-                self.editor_size = Some(window.viewport_size());
-                let size = gpui::size(px(conversion::WIDTH), px(conversion::HEIGHT));
-                resize(size, false, window, cx);
+                // A full screen window can't change its size.
+                if !window.is_fullscreen() {
+                    self.editor_size = Some(window.viewport_size());
+                    let size = gpui::size(px(conversion::WIDTH), px(conversion::HEIGHT));
+                    resize(size, false, window, cx);
+                }
             }
             Showing::Editor => {
                 window.focus(&self.focus, cx);
