@@ -295,7 +295,7 @@ mod tests {
 
         fn fixture(&self, name: &str) -> PathBuf {
             let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../test/fixtures")
+                .join("tests/fixtures")
                 .join(name);
             fs::copy(source, self.path(name)).unwrap();
             self.path(name)

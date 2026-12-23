@@ -1,7 +1,4 @@
-node_modules
-/renderer/out
-/renderer/.next
-/app/dist
-/dist
-/dist-js
 /target
+/dist
+/.release-me
+/packages

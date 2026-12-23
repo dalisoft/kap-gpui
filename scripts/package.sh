@@ -22,7 +22,7 @@ case "$target" in
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp "$out/kap" "$app/Contents/MacOS/kap"
     sed "s/@VERSION@/$version/" packaging/Info.plist >"$app/Contents/Info.plist"
-    cp build/icon.icns "$app/Contents/Resources/icon.icns"
+    cp packaging/icon.icns "$app/Contents/Resources/icon.icns"
     # Helpers must be in a code directory to be signed as nested code.
     scripts/fetch-tools.sh "$app/Contents/MacOS" macos "$arch"
     identity=${KAP_SIGN_IDENTITY:--}
@@ -58,7 +58,8 @@ case "$target" in
 Package: kap
 Version: ${version/-/\~}
 Architecture: $([ "$arch" = aarch64 ] && echo arm64 || echo amd64)
-Maintainer: Wulkano <hello@wulkano.com>
+Maintainer: Davlatjon Shavkatov <3511344+dalisoft@users.noreply.github.com>
+Homepage: https://github.com/dalisoft/kap-gpui
 Depends: libc6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libvulkan1, libxcb-shm0, libasound2 | libasound2t64
 Recommends: pulseaudio-utils, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-ugly
 Section: video
