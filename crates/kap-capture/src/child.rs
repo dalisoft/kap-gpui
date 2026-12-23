@@ -293,7 +293,11 @@ impl CaptureChild {
     }
 
     /// Asks the child to finalize the file and waits for it.
-    pub fn finish(mut self) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
+        self.finish_within(FINISH_TIMEOUT)
+    }
+
+    fn finish_within(mut self, limit: Duration) -> Result<()> {
         if self.child.try_wait()?.is_none() {
             match self.stop {
                 Stop::Quit => {
@@ -310,7 +314,7 @@ impl CaptureChild {
                 }
             }
         }
-        let deadline = Instant::now() + FINISH_TIMEOUT;
+        let deadline = Instant::now() + limit;
         loop {
             match self.child.try_wait()? {
                 Some(status) if status.success() => return Ok(()),
@@ -873,6 +877,20 @@ mod tests {
         assert!(audio.windows(2).any(|pair| pair == ["-map", "1:a:0"]));
         // Mono at this bitrate can hang ffmpeg's AAC encoder.
         assert!(audio.windows(2).any(|pair| pair == ["-ac", "2"]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_ends_a_recorder_that_ignores_it() {
+        // Like an encoder caught in an endless loop.
+        let script = "trap '' TERM INT; echo frame=1; while :; do :; done";
+        let spec = Spec::ffmpeg(Path::new("/bin/sh"), args(["-c", script]));
+        let recorder = CaptureChild::start(spec).unwrap();
+        let process = format!("/proc/{}", recorder.child.id());
+        let error = recorder.finish_within(Duration::from_millis(200));
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("could not be finalized in time"), "{error}");
+        assert!(!Path::new(&process).exists());
     }
 
     #[cfg(target_os = "linux")]
