@@ -223,14 +223,28 @@ fn check_gstreamer(audio: bool) -> Result<()> {
         ));
     }
     let audio_elements: &[_] = if audio { &AUDIO_ELEMENTS } else { &[] };
-    let missing: Vec<_> = VIDEO_ELEMENTS
-        .iter()
-        .chain(audio_elements)
-        .filter(|(element, _)| {
-            let args = child::args(["--exists", element]);
-            child::run(Path::new("gst-inspect-1.0"), &args).is_err()
-        })
-        .collect();
+    let exists = |element: &str| {
+        let args = child::args(["--exists", element]);
+        child::run(Path::new("gst-inspect-1.0"), &args).is_ok()
+    };
+    let wanted: Vec<_> = VIDEO_ELEMENTS.iter().chain(audio_elements).collect();
+    let missing: Vec<_> = std::thread::scope(|scope| {
+        // Alone, because it rebuilds GStreamer's plugin cache when that is out of date, which
+        // the others would otherwise all do at once.
+        let first = exists(wanted[0].0);
+        let others: Vec<_> = wanted[1..]
+            .iter()
+            .map(|(element, _)| scope.spawn(|| exists(element)))
+            .collect();
+        let found =
+            std::iter::once(first).chain(others.into_iter().map(|check| check.join().unwrap()));
+        wanted
+            .iter()
+            .zip(found)
+            .filter(|(_, found)| !found)
+            .map(|(element, _)| *element)
+            .collect()
+    });
     missing_message(&missing).map_or(Ok(()), |message| Err(Error::Other(message)))
 }
 
