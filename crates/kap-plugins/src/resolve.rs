@@ -494,16 +494,18 @@ impl Resolver {
                 }
             }
             for import in &compiled.imports {
-                let needed = !import.guarded && (own || (always && !import.conditional));
+                let loads = always && !import.conditional && !import.guarded;
+                // Lazily loaded dependency code is only worth following for own files.
+                if !own && !loads {
+                    continue;
+                }
+                let needed = !import.guarded;
                 match self.resolve_with(&lookup, &path, &import.specifier, import.kind) {
                     Ok(Resolved::File(next)) => {
                         if own && !import.guarded && is_package(&next, "ws") {
                             report("needs WebSockets (ws), which are not supported".into());
                         }
-                        // Lazily loaded dependency code is only worth following for own files.
-                        if own || (always && !import.conditional && !import.guarded) {
-                            queue.push((next, always && !import.conditional && !import.guarded));
-                        }
+                        queue.push((next, loads));
                     }
                     Ok(Resolved::Unsupported(name)) if needed => {
                         report(format!("needs the unsupported Node module “{name}”"));
