@@ -438,12 +438,27 @@ fn x11grab_args(
             audio,
         ]));
     }
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    args.extend(child::args([
+        "-threads",
+        &encoder_threads(region, options.fps, cpus).to_string(),
+    ]));
     args.extend(child::ffmpeg_output_args(
         options.fps,
         options.audio_input.is_some(),
         output,
     ));
     args
+}
+
+/// `zerolatency` cuts every frame into one slice for each thread. By default that is one for each
+/// CPU, which costs more in waking threads up than it gains. Four keep up with 1080p60 several
+/// times over; larger pictures get more.
+fn encoder_threads(region: Region, fps: u32, cpus: usize) -> usize {
+    const PIXELS_PER_SECOND: u64 = 1920 * 1080 * 15;
+    let pixels = u64::from(region.width) * u64::from(region.height) * u64::from(fps);
+    let wanted = pixels.div_ceil(PIXELS_PER_SECOND).clamp(4, 16) as usize;
+    wanted.min(cpus)
 }
 
 #[cfg(test)]
@@ -490,6 +505,25 @@ mod tests {
         let args = x11grab_args(":0.0", region, &options, Path::new("a.mp4"));
         assert!(has(&args, ["-draw_mouse", "1"]));
         assert!(has(&args, ["-f", "pulse"]) && has(&args, ["-i", "mic"]));
+    }
+
+    #[test]
+    fn encoder_threads_follow_the_load() {
+        let threads = |width, height, fps, cpus| {
+            let region = Region {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            encoder_threads(region, fps, cpus)
+        };
+        assert_eq!(threads(1920, 1080, 60, 36), 4);
+        assert_eq!(threads(3840, 2160, 30, 36), 8);
+        assert_eq!(threads(3840, 2160, 60, 36), 16);
+        assert_eq!(threads(7680, 4320, 60, 36), 16);
+        assert_eq!(threads(3840, 2160, 60, 8), 8);
+        assert_eq!(threads(100, 100, 30, 2), 2);
     }
 
     #[test]
