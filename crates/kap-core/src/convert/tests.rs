@@ -1,0 +1,539 @@
+use super::*;
+use crate::{VideoInfo, hw::Hardware};
+use std::{
+    sync::{Mutex, OnceLock, atomic::AtomicUsize, atomic::Ordering},
+    thread,
+};
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test/fixtures")
+        .join(name)
+}
+
+/// The first seconds of `input@2x.mp4`. GIF palettes are made from the whole input, so the
+/// complete file would take most of the suite's time.
+fn short_clip() -> PathBuf {
+    static CLIP: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    CLIP.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("short.mp4");
+        let status = ffmpeg::command(ffmpeg::ffmpeg_path().unwrap())
+            .args(["-v", "error", "-t", "5", "-i"])
+            .arg(fixture("input@2x.mp4"))
+            .args(["-c", "copy"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        (dir, clip)
+    })
+    .1
+    .clone()
+}
+
+fn options(format: Format, input: &str, size: (u32, u32), trim: (f64, f64)) -> ConversionOptions {
+    ConversionOptions {
+        input: fixture(input),
+        format,
+        start: trim.0,
+        end: trim.1,
+        width: size.0,
+        height: size.1,
+        fps: 15,
+        should_crop: true,
+        mute: false,
+        edit_service: None,
+    }
+}
+
+fn software() -> Tools {
+    Tools::find(false).unwrap()
+}
+
+/// Converts in an empty folder and checks that only the export remains in it.
+fn export_with(tools: &Tools, options: &ConversionOptions) -> (VideoInfo, Vec<u8>, Vec<Progress>) {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir
+        .path()
+        .join("100%d done")
+        .with_extension(options.format.extension());
+    let reports = Mutex::new(Vec::new());
+    let result = tools
+        .convert(
+            options,
+            &Settings::default(),
+            &output,
+            &|progress| reports.lock().unwrap().push(progress),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(result, output);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    (
+        ffmpeg::probe(&output).unwrap(),
+        fs::read(&output).unwrap(),
+        reports.into_inner().unwrap(),
+    )
+}
+
+fn export(options: &ConversionOptions) -> (VideoInfo, Vec<Progress>) {
+    let (info, _, reports) = export_with(&software(), options);
+    (info, reports)
+}
+
+fn assert_media(info: &VideoInfo, codec: &str, size: (u32, u32), fps: f64, duration: f64) {
+    assert_eq!(info.codec, codec);
+    assert_eq!((info.width, info.height), size);
+    assert!((info.fps - fps).abs() < 0.1, "{info:?}");
+    assert!((info.duration - duration).abs() < 0.25, "{info:?}");
+}
+
+fn audio_codec(file: &[u8]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    fs::write(&path, file).unwrap();
+    let output = ffmpeg::command(ffmpeg::ffprobe_path().unwrap())
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+// Arguments, compared literally with what main/converters/h264.ts builds.
+
+fn joined(args: &[OsString]) -> String {
+    let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
+    args.join(" ")
+}
+
+fn sample(format: Format) -> ConversionOptions {
+    ConversionOptions {
+        input: "/in.mp4".into(),
+        fps: 30,
+        ..options(format, "", (469, 839), (30.0, 43.5))
+    }
+}
+
+const SOFTWARE: Encoder = Encoder::Software { libaom: true };
+
+#[test]
+fn software_arguments_match_the_original() {
+    let video = |options: &ConversionOptions| {
+        joined(&video_args(options, SOFTWARE, true, Path::new("/out.mp4")))
+    };
+    assert_eq!(
+        video(&sample(Format::Mp4)),
+        "-ss 30 -i /in.mp4 -t 13.5 -s 470x840 -r 30 /out.mp4"
+    );
+    assert_eq!(
+        video(&sample(Format::Hevc)),
+        "-i /in.mp4 -r 30 -c:a libopus -tag:v hvc1 -s 470x840 -ss 30 -to 43.5 -c:v libx265 -preset medium /out.mp4"
+    );
+    assert_eq!(
+        video(&sample(Format::Av1)),
+        "-i /in.mp4 -r 30 -c:v libaom-av1 -c:a libopus -crf 34 -b:v 0 -strict experimental -cpu-used 4 -row-mt 1 -tiles 2x2 -s 470x840 -ss 30 -to 43.5 /out.mp4"
+    );
+
+    let whole = |format| ConversionOptions {
+        width: 640,
+        height: 480,
+        should_crop: false,
+        mute: true,
+        ..sample(format)
+    };
+    assert_eq!(video(&whole(Format::Mp4)), "-i /in.mp4 -r 30 -an /out.mp4");
+    assert_eq!(
+        video(&whole(Format::Hevc)),
+        "-i /in.mp4 -r 30 -c:a libopus -tag:v hvc1 -an -c:v libx265 -preset medium /out.mp4"
+    );
+    // Odd dimensions are resized without a crop too.
+    let odd = ConversionOptions {
+        width: 641,
+        ..whole(Format::Mp4)
+    };
+    assert_eq!(
+        video(&odd),
+        "-ss 30 -i /in.mp4 -t 13.5 -s 642x480 -r 30 -an /out.mp4"
+    );
+
+    let webm = joined(&webm_args(&sample(Format::Webm), Path::new("/out.webm")));
+    let (start, rest) = webm.split_once(" -deadline ").unwrap();
+    assert!(start.starts_with("-i /in.mp4 -threads "));
+    assert_eq!(
+        rest,
+        "good -b:v 1M -codec:v vp9 -codec:a vorbis -ac 2 -strict -2 -r 30 -s 470x840 -ss 30 -to 43.5 /out.webm"
+    );
+    assert_eq!(
+        joined(&apng_args(&sample(Format::Apng), true, Path::new("/o"))),
+        "-i /in.mp4 -vf fps=30,scale=469:839:flags=lanczos -plays 0 -ss 30 -to 43.5 /o"
+    );
+    assert_eq!(
+        joined(&apng_args(&whole(Format::Apng), false, Path::new("/o"))),
+        "-i /in.mp4 -vf fps=30 -plays 1 -an /o"
+    );
+    let gif = sample(Format::Gif);
+    assert_eq!(
+        joined(&palette_args(&gif, Path::new("/p"))),
+        "-i /in.mp4 -vf fps=30,scale=469:839:flags=lanczos,palettegen -ss 30 -to 43.5 /p"
+    );
+    assert_eq!(
+        joined(&gif_args(
+            &gif,
+            Some(Path::new("/p")),
+            true,
+            Path::new("/o")
+        )),
+        "-i /in.mp4 -i /p -filter_complex fps=30,scale=469:839:flags=lanczos[x]; [x][1:v]paletteuse -loop 0 -ss 30 -to 43.5 /o"
+    );
+    assert_eq!(
+        joined(&gif_args(&whole(Format::Gif), None, false, Path::new("/o"))),
+        "-i /in.mp4 -vf fps=30 -loop -1 /o"
+    );
+}
+
+#[test]
+fn hardware_arguments() {
+    let args = |format, backend| {
+        joined(&video_args(
+            &sample(format),
+            Encoder::Hardware(backend),
+            true,
+            Path::new("/out.mp4"),
+        ))
+    };
+    assert_eq!(
+        args(Format::Hevc, Backend::VideoToolbox),
+        "-i /in.mp4 -r 30 -c:a libopus -tag:v hvc1 -s 470x840 -ss 30 -to 43.5 -c:v hevc_videotoolbox -allow_sw 0 -q:v 50 -g 250 /out.mp4"
+    );
+    // VA-API scales before the upload.
+    assert_eq!(
+        args(Format::Mp4, Backend::Vaapi),
+        "-ss 30 -i /in.mp4 -t 13.5 -r 30 -vf scale=470:840,format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 24 -g 250 /out.mp4"
+    );
+    let av1 = args(Format::Av1, Backend::Nvenc);
+    assert!(av1.contains("-c:v av1_nvenc") && !av1.contains("-crf"));
+}
+
+#[test]
+fn progress_reports() {
+    let mut tracker = Tracker::new(10.0);
+    assert_eq!(tracker.line("out_time_us=N/A"), None);
+    assert_eq!(tracker.line("speed=N/A"), None);
+    assert_eq!(tracker.line("progress=continue"), Some((None, None)));
+    tracker.line("out_time_us=1000000");
+    tracker.line("speed= 2.0x");
+    assert_eq!(tracker.line("progress=continue"), Some((Some(0.1), None)));
+    tracker.line("out_time_us=5000000");
+    assert_eq!(
+        tracker.line("progress=continue"),
+        Some((Some(0.5), Some("2s".into())))
+    );
+    tracker.line("out_time_us=12000000");
+    assert_eq!(
+        tracker.line("progress=end"),
+        Some((Some(1.0), Some("1s".into())))
+    );
+    assert_eq!(format_eta(59.9), "59s");
+    assert_eq!(format_eta(179.0), "2m");
+    assert_eq!(format_eta(7300.0), "2h");
+}
+
+// Real exports.
+
+#[test]
+fn mp4_with_and_without_sound() {
+    let mut options = options(Format::Mp4, "input@2x.mp4", (469, 839), (30.0, 36.5));
+    options.fps = 39;
+    let (info, bytes, reports) = export_with(&software(), &options);
+    assert_media(&info, "h264", (470, 840), 39.0, 6.5);
+    assert_eq!(audio_codec(&bytes), "aac");
+    assert!(reports.iter().all(|report| report.label == "Converting"));
+    let fractions: Vec<_> = reports.iter().filter_map(|r| r.fraction).collect();
+    assert!(fractions.is_sorted());
+    assert!(*fractions.last().unwrap() > 0.95);
+    assert!(reports.iter().any(|report| report.eta.is_some()));
+
+    options.mute = true;
+    options.end = 32.0;
+    assert!(!export(&options).0.has_audio);
+}
+
+#[test]
+fn odd_dimensions_are_resized_without_a_crop() {
+    let mut options = options(Format::Mp4, "input.mp4", (255, 143), (11.5, 14.0));
+    options.should_crop = false;
+    let (info, _) = export(&options);
+    assert_media(&info, "h264", (256, 144), 15.0, 2.5);
+    assert!(!info.has_audio);
+}
+
+#[test]
+fn containers_accept_the_audio() {
+    for (format, video, audio, size) in [
+        (Format::Hevc, "hevc", "opus", (236, 132)),
+        (Format::Av1, "av1", "opus", (236, 132)),
+        (Format::Webm, "vp9", "vorbis", (236, 132)),
+        (Format::Apng, "apng", "", (235, 131)),
+        (Format::Gif, "gif", "", (235, 131)),
+    ] {
+        // GIF delays are whole hundredths of a second, so 15 fps would not be exact.
+        let options = ConversionOptions {
+            fps: 10,
+            input: short_clip(),
+            ..options(format, "", (235, 131), (1.0, 3.0))
+        };
+        let (info, bytes, _) = export_with(&software(), &options);
+        assert_eq!(info.codec, video);
+        assert_eq!((info.width, info.height), size);
+        assert!((info.fps - 10.0).abs() < 0.1, "{info:?}");
+        assert_eq!(audio_codec(&bytes), audio);
+        // FFmpeg states no duration for APNG; `probe` measures it.
+        assert!((info.duration - 2.0).abs() < 0.25, "{info:?}");
+    }
+}
+
+#[test]
+fn svt_replaces_a_missing_libaom() {
+    let options = &options(Format::Av1, "input@2x.mp4", (235, 131), (1.0, 3.0));
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.mp4");
+    let args = video_args(options, Encoder::Software { libaom: false }, true, &output);
+    software()
+        .own(&args, options, "", &|_| {}, &CancelToken::new())
+        .unwrap();
+    let info = ffmpeg::probe(&output).unwrap();
+    assert_media(&info, "av1", (236, 132), 15.0, 2.0);
+    assert!(info.has_audio);
+}
+
+#[test]
+fn gif_compression_is_optional() {
+    let mut options = options(Format::Gif, "", (510, 286), (1.0, 4.0));
+    options.input = short_clip();
+    options.fps = 10;
+    let mut tools = software();
+    let (_, compressed, reports) = export_with(&tools, &options);
+    let is_compressing = |report: &Progress| report.label == "Compressing";
+    assert_eq!(reports.iter().any(is_compressing), tools.gifsicle.is_some());
+    tools.gifsicle = None;
+    let (info, plain, reports) = export_with(&tools, &options);
+    assert_media(&info, "gif", (510, 286), 10.0, 3.0);
+    assert!(!reports.iter().any(is_compressing));
+    assert!(plain.len() >= compressed.len());
+}
+
+#[test]
+fn crop_trims_and_keeps_the_sound() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("cropped.mp4");
+    let options = options(Format::Gif, "input@2x.mp4", (301, 201), (2.0, 4.0));
+    let labels = Mutex::new(Vec::new());
+    software()
+        .crop(
+            &options,
+            &Settings::default(),
+            &output,
+            &|progress| labels.lock().unwrap().push(progress.label),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let info = ffmpeg::probe(&output).unwrap();
+    assert_eq!((info.width, info.height), (302, 202));
+    assert!((info.duration - 2.0).abs() < 0.1);
+    assert!(info.has_audio);
+    assert!(labels.lock().unwrap().iter().all(|l| l == "Cropping"));
+}
+
+#[test]
+fn plugin_arguments_run_as_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("reversed.mp4").display().to_string();
+    let input = fixture("input@2x.mp4").display().to_string();
+    let args: Vec<String> = [
+        "-t",
+        "1",
+        "-i",
+        &input,
+        "-an",
+        "-vf",
+        "scale=64:-2",
+        &output,
+    ]
+    .map(Into::into)
+    .into();
+    let run = || run_ffmpeg(&args, 1.0, "Reversing", &|_| {}, &CancelToken::new());
+    run().unwrap();
+    let before = fs::read(&output).unwrap();
+    // Neither overwrites nor waits for an answer.
+    let error = run().unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error}");
+    assert_eq!(fs::read(&output).unwrap(), before);
+}
+
+#[test]
+fn failure_keeps_the_previous_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.mp4");
+    fs::write(&output, "previous").unwrap();
+    let mut tools = software();
+    // The whole ladder runs and the last error is the useful one.
+    tools.detected.hardware = Hardware {
+        hevc: Some(Backend::Nvenc),
+        decode: Some(Backend::Nvenc),
+        ..Default::default()
+    };
+    let options = options(Format::Hevc, "corrupt.mp4", (100, 100), (0.0, 1.0));
+    let error = tools
+        .convert(
+            &options,
+            &Settings::default(),
+            &output,
+            &|_| {},
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("moov atom not found"), "{error}");
+    assert_eq!(fs::read(&output).unwrap(), b"previous");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn cancel_is_prompt_and_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    for format in [Format::Hevc, Format::Gif] {
+        let output = dir.path().join("out").with_extension(format.extension());
+        let options = options(format, "input@2x.mp4", (1920, 1080), (0.0, 60.0));
+        let cancel = CancelToken::new();
+        let reports = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                software().convert(
+                    &options,
+                    &Settings::default(),
+                    &output,
+                    &|_| {
+                        reports.fetch_add(1, Ordering::Relaxed);
+                    },
+                    &cancel,
+                )
+            });
+            while reports.load(Ordering::Relaxed) == 0 {
+                assert!(!job.is_finished());
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            let canceled = Instant::now();
+            cancel.cancel();
+            assert!(job.join().unwrap().unwrap_err().is_canceled());
+            assert!(canceled.elapsed() < Duration::from_secs(1));
+        });
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
+/// Stands in for a GPU: logs every call and fails those that match `fails`. Hardware encodes
+/// that do not fail are done by libx264 or libx265.
+#[cfg(unix)]
+fn fake_gpu(dir: &Path, fails: &str) -> Tools {
+    use std::os::unix::fs::PermissionsExt;
+    let mut tools = software();
+    let script = format!(
+        r#"#!/bin/bash
+real='{}'
+case "$*" in *-encoders*) exec "$real" "$@";; esac
+echo "$*" >> '{}'
+for last; do :; done
+case "$*" in {fails}) echo partial > "$last"; echo "GPU failure" >&2; exit 1;; esac
+args=()
+while (($#)); do
+  case "$1" in
+    -hwaccel|-allow_sw|-q:v) shift;;
+    h264_videotoolbox) args+=(libx264);;
+    hevc_videotoolbox) args+=(libx265);;
+    *) args+=("$1");;
+  esac
+  shift
+done
+exec "$real" "${{args[@]}}"
+"#,
+        tools.ffmpeg.display(),
+        dir.join("log").display(),
+    );
+    let program = dir.join("ffmpeg");
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    tools.ffmpeg = program;
+    tools.detected.hardware = Hardware {
+        h264: Some(Backend::VideoToolbox),
+        hevc: Some(Backend::VideoToolbox),
+        av1: None,
+        decode: Some(Backend::VideoToolbox),
+    };
+    tools
+}
+
+#[cfg(unix)]
+#[test]
+fn retries_with_less_hardware() {
+    for format in [Format::Mp4, Format::Hevc] {
+        let options = ConversionOptions {
+            mute: true,
+            ..options(format, "input.mp4", (320, 180), (1.0, 2.0))
+        };
+        let (expected, expected_bytes, _) = export_with(&software(), &options);
+        // (decode, encode) per attempt
+        for (fails, attempts) in [
+            ("nothing", &[(true, true)][..]),
+            ("*-hwaccel*", &[(true, true), (false, true)]),
+            (
+                "*_videotoolbox*",
+                &[(true, true), (false, true), (false, false)],
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let tools = fake_gpu(dir.path(), fails);
+            let (info, bytes, _) = export_with(&tools, &options);
+            let log = fs::read_to_string(dir.path().join("log")).unwrap();
+            let actual: Vec<_> = log
+                .lines()
+                .map(|line| {
+                    assert_eq!(line.contains("-xerror"), line.contains("-hwaccel"));
+                    (line.contains("-hwaccel"), line.contains("_videotoolbox"))
+                })
+                .collect();
+            assert_eq!(actual, attempts, "{fails}: {log}");
+            assert_eq!(info, expected);
+            if attempts.last() == Some(&(false, false)) {
+                // The fallback is the plain software export, byte for byte.
+                assert!(bytes == expected_bytes);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_turn_hardware_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = fake_gpu(dir.path(), "nothing");
+    let options = options(Format::Mp4, "input.mp4", (320, 180), (1.0, 2.0));
+    for (hardware_encode, hardware_decode) in [(false, false), (true, false), (false, true)] {
+        let settings = Settings {
+            hardware_encode,
+            hardware_decode,
+            ..Default::default()
+        };
+        let _ = fs::remove_file(dir.path().join("log"));
+        let output = dir.path().join("out.mp4");
+        tools
+            .convert(&options, &settings, &output, &|_| {}, &CancelToken::new())
+            .unwrap();
+        let log = fs::read_to_string(dir.path().join("log")).unwrap();
+        assert_eq!(log.contains("_videotoolbox"), hardware_encode);
+        assert_eq!(log.contains("-hwaccel"), hardware_decode);
+    }
+}

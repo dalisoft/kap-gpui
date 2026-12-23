@@ -9,6 +9,7 @@ pub mod gif_estimate;
 pub mod history;
 pub mod hw;
 pub mod paths;
+mod process;
 pub mod settings;
 pub mod types;
 

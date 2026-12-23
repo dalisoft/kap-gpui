@@ -3572,6 +3572,7 @@ name = "kap-core"
 version = "4.0.0-alpha.1"
 dependencies = [
  "dirs",
+ "jiff 1.1.1",
  "log",
  "serde",
  "serde_json",

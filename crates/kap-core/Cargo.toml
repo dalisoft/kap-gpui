@@ -11,3 +11,4 @@ serde_json.workspace = true
 tempfile.workspace = true
 log.workspace = true
 dirs = "6"
+jiff = "1.1"
