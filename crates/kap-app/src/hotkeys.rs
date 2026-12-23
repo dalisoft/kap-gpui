@@ -20,7 +20,7 @@ struct Hotkeys {
 
 /// Registers shortcuts and re-registers them when settings change.
 pub fn init(cx: &mut App) {
-    if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+    if cx.compositor_name() == "Wayland" {
         log::warn!(
             "Global shortcuts don't work on Wayland. Bind a key to run `kap` in the system's \
              keyboard settings instead."

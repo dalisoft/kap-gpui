@@ -2,6 +2,7 @@
 use crate::{
     cropper, dialog, editor, exports, links, preferences,
     recorder::{self, Phase, Recorder},
+    services::{self, RecordService},
     state::{self, AppState},
 };
 use gpui::{App, AppContext as _, Entity, Global, PathPromptOptions};
@@ -28,6 +29,8 @@ pub enum Command {
     ToggleCursor,
     ToggleClicks,
     Toggle60Fps,
+    /// Turns a plugin's recording service on or off.
+    ToggleService(RecordService),
     Stop,
     Pause,
     Resume,
@@ -89,13 +92,20 @@ pub fn init(cx: &mut App) {
     cx.set_global(Microphones(microphones));
     cx.on_action(|Run(command), cx| run(command.clone(), cx));
     refresh_microphones(cx);
+    services::init(cx);
+}
+
+/// Looks for changes outside of Kap before a menu is used.
+pub fn refresh(cx: &mut App) {
+    refresh_microphones(cx);
+    services::refresh(cx);
 }
 
 pub fn microphones(cx: &App) -> Entity<Vec<AudioInput>> {
     cx.global::<Microphones>().0.clone()
 }
 
-pub fn refresh_microphones(cx: &mut App) {
+fn refresh_microphones(cx: &mut App) {
     let list = cx.background_spawn(async { kap_capture::audio_inputs() });
     let microphones = microphones(cx);
     cx.spawn(async move |cx| match list.await {
@@ -143,6 +153,7 @@ pub fn run(command: Command, cx: &mut App) {
         Command::Toggle60Fps => {
             state::update_settings(cx, |settings| settings.record60fps ^= true);
         }
+        Command::ToggleService(service) => services::toggle(service, cx),
         Command::Stop => recorder::stop(cx),
         Command::Pause => recorder::pause(cx),
         Command::Resume => recorder::resume(cx),
@@ -204,6 +215,7 @@ pub fn tray_menu(cx: &App) -> Vec<Entry> {
     let mut menu = vec![Entry::item("New Recording", Command::NewRecording)];
     menu.extend(library(&history(cx)));
     menu.push(Entry::Separator);
+    menu.extend(services_menu(cx));
     menu.push(Entry::submenu("Microphone", microphone_menu(cx)));
     menu.push(Entry::item("Preferences…", Command::ShowPreferences));
     menu.push(Entry::Separator);
@@ -231,6 +243,7 @@ pub fn cropper_menu(cx: &App) -> Vec<Entry> {
         settings.record60fps,
         Command::Toggle60Fps,
     ));
+    menu.extend(services_menu(cx));
     menu.push(Entry::Separator);
     menu.extend(library(&history(cx)));
     menu.push(Entry::Separator);
@@ -241,6 +254,26 @@ pub fn cropper_menu(cx: &App) -> Vec<Entry> {
 
 pub fn microphone_menu(cx: &App) -> Vec<Entry> {
     microphone_entries(state::settings(cx), microphones(cx).read(cx))
+}
+
+/// Toggles for what plugins do while recording, when any plugin does.
+fn services_menu(cx: &App) -> Option<Entry> {
+    let enabled = &state::settings(cx).enabled_record_services;
+    service_entries(services::known(cx).read(cx), enabled)
+}
+
+fn service_entries(services: &[RecordService], enabled: &[String]) -> Option<Entry> {
+    let entries: Vec<_> = services
+        .iter()
+        .map(|service| {
+            Entry::check(
+                &service.title,
+                enabled.contains(&service.id()),
+                Command::ToggleService(service.clone()),
+            )
+        })
+        .collect();
+    (!entries.is_empty()).then(|| Entry::submenu("Plugins", entries))
 }
 
 fn history(cx: &App) -> Vec<PastRecording> {
@@ -411,6 +444,30 @@ mod tests {
         assert_eq!(checked(&settings), Some(3));
         settings.audio_input_device_id = Some("gone".into());
         assert_eq!(checked(&settings), Some(1));
+    }
+
+    #[test]
+    fn plugins_have_toggles_only_when_they_record() {
+        assert_eq!(service_entries(&[], &["a/b".into()]), None);
+        let service = |plugin: &str, title: &str| RecordService {
+            plugin: plugin.into(),
+            title: title.into(),
+        };
+        let services = [service("kap-dnd", "Silence"), service("@me/x", "Hide/Show")];
+        let menu = service_entries(&services, &["@me/x/Hide/Show".into()]);
+        let expected = vec![
+            Entry::check(
+                "Silence",
+                false,
+                Command::ToggleService(services[0].clone()),
+            ),
+            Entry::check(
+                "Hide/Show",
+                true,
+                Command::ToggleService(services[1].clone()),
+            ),
+        ];
+        assert_eq!(menu, Some(Entry::submenu("Plugins", expected)));
     }
 
     #[test]

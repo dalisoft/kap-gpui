@@ -108,3 +108,23 @@ fn clicking_outside_closes_but_the_bar_does_not(cx: &mut TestAppContext) {
         assert!(extra.contains_key("cropper"));
     });
 }
+
+#[gpui::test]
+fn the_portal_window_records_and_closes_from_the_keyboard(cx: &mut TestAppContext) {
+    let fake = setup(cx);
+    let show = |cx: &mut TestAppContext| {
+        cx.update(|cx| open_with(false, cx));
+        cx.run_until_parked();
+        let window = cx.update(|cx| current(cx).unwrap().portal.unwrap());
+        VisualTestContext::from_window(window, cx)
+    };
+    show(cx).simulate_keystrokes("escape");
+    assert!(!cx.update(|cx| is_open(cx)));
+
+    show(cx).simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| recorder::phase(cx)), Phase::Recording);
+    assert_eq!(fake.started.load(Ordering::SeqCst), 1);
+    // It must not cover the desktop's own picker.
+    assert!(!cx.update(|cx| is_open(cx)));
+}

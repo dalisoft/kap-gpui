@@ -24,12 +24,14 @@ mod native;
 mod preferences;
 mod recorder;
 mod recovery;
+mod services;
 mod state;
 mod tray;
 
 use gpui::{App, QuitMode};
 use gpui_component::Theme;
 use instance::Instance;
+use std::time::Duration;
 
 fn main() {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("warn,kap=info"));
@@ -87,6 +89,7 @@ fn start(arguments: Vec<String>, cx: &mut App) {
     app_menu::init(cx);
     tray::init(cx);
     hotkeys::init(cx);
+    cropper::controls::init(cx);
     // Development builds must not take links away from an installed Kap.
     if !cfg!(debug_assertions) {
         let registered = cx.register_url_scheme("kap");
@@ -105,9 +108,25 @@ fn start(arguments: Vec<String>, cx: &mut App) {
         Ok("exports") => exports::open(cx),
         Ok(_) => {}
         Err(_) if !arguments.is_empty() => links::open(&arguments, cx),
-        Err(_) if !recovered && !launched_hidden() => cropper::open(cx),
+        Err(_) if launched_hidden() => show_without_tray(cx),
+        Err(_) if !recovered => cropper::open(cx),
         Err(_) => {}
     }
+}
+
+/// Starting hidden makes sense only with a tray. At login Kap may be faster than the panel.
+fn show_without_tray(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_secs(10))
+            .await;
+        cx.update(|cx| {
+            if !tray::is_available(cx) && cx.windows().is_empty() {
+                cropper::open(cx);
+            }
+        });
+    })
+    .detach();
 }
 
 fn launched_hidden() -> bool {

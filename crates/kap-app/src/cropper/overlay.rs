@@ -2,7 +2,8 @@
 use super::{
     Session, action_bar, activate, close, display_bounds,
     geometry::{
-        Area, Handle, Hit, Pos, Ratio, Released, Selection, contains, pos, slide, to_local,
+        Area, Handle, Hit, Pos, Ratio, Released, Selection, contains, on_pixels, pos, slide,
+        to_local,
     },
     may_follow_pointer, pick,
 };
@@ -13,12 +14,13 @@ use crate::{
 };
 use gpui::{
     Context, CursorStyle, Div, Entity, FocusHandle, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Subscription,
-    Window, black, canvas, div, prelude::*, px, rgb, rgba, white,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, SharedString,
+    Subscription, Window, black, canvas, div, img, prelude::*, px, rgb, rgba, white,
 };
 use gpui_component::input::{InputEvent, InputState};
 use kap_core::Rect;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Remembered between recordings, as `cropper` in the settings.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -42,6 +44,8 @@ pub struct SetRatio(pub u32, pub u32);
 
 pub struct Overlay {
     display_id: u64,
+    /// A picture of the screen, where the overlay can't be transparent.
+    backdrop: Option<Arc<RenderImage>>,
     pub session: Entity<Session>,
     pub selection: Selection,
     /// Top left of the action bar.
@@ -79,6 +83,7 @@ impl Overlay {
     pub fn new(
         display_id: u64,
         display: Rect,
+        backdrop: Option<Arc<RenderImage>>,
         session: Entity<Session>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -116,6 +121,7 @@ impl Overlay {
         focus.focus(window, cx);
         let this = Self {
             display_id,
+            backdrop,
             bar,
             bar_grab: None,
             advanced: saved.advanced,
@@ -416,9 +422,9 @@ impl Overlay {
     }
 
     /// The four dimmed areas around the selection.
-    fn dims(&self, opacity: f32) -> impl Iterator<Item = Div> + use<> {
+    fn dims(&self, opacity: f32, scale: f32) -> impl Iterator<Item = Div> + use<> {
         let Area { width, height } = self.selection.screen;
-        let hole = self.selection.rect.unwrap_or_default();
+        let hole = on_pixels(self.selection.rect.unwrap_or_default(), scale.into());
         let bottom = hole.y + hole.height;
         let right = hole.x + hole.width;
         let rect = |x, y, width, height| Rect {
@@ -437,11 +443,13 @@ impl Overlay {
         .map(move |rect| place(rect).bg(black().opacity(opacity)))
     }
 
-    fn outline(&self, handles: bool) -> Option<Div> {
-        let rect = self.selection.rect?;
-        // One pixel outside, so the line is never part of the recording. An element's border covers
+    fn outline(&self, handles: bool, scale: f32) -> Option<Div> {
+        let rect = on_pixels(self.selection.rect?, scale.into());
+        // Whole device pixels, or rounding could move the line into the recording.
+        let width = px(scale.round().max(1.) / scale);
+        // Just outside, so the line is never part of the recording. An element's border covers
         // its children, so both lines are elements of their own.
-        let line = || div().absolute().inset(px(-1.)).border_1();
+        let line = || div().absolute().inset(-width).border(width);
         let handles = handles
             .then(|| self.selection.handles())
             .into_iter()
@@ -539,10 +547,11 @@ impl Render for Overlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let base = div().size_full().relative().overflow_hidden();
         let recording = recorder::phase(cx) != Phase::Idle;
+        let scale = window.scale_factor();
         if recording {
             return base
-                .children(self.dims(0.1))
-                .children(self.active.then(|| self.outline(false)).flatten())
+                .children(self.dims(0.1, scale))
+                .children(self.active.then(|| self.outline(false, scale)).flatten())
                 .into_any_element();
         }
         let picking = self.is_picking(cx);
@@ -578,9 +587,14 @@ impl Render for Overlay {
                 )
                 .size_0(),
             )
-            .children(self.dims(if picking { 0.3 } else { 0.5 }))
+            .children(
+                self.backdrop
+                    .clone()
+                    .map(|picture| img(picture).absolute().size_full()),
+            )
+            .children(self.dims(if picking { 0.3 } else { 0.5 }, scale))
             .when(self.active && !picking, |this| {
-                this.children(self.outline(!self.selection.is_moving()))
+                this.children(self.outline(!self.selection.is_moving(), scale))
             })
             .children(self.picked_window(cx))
             .when(self.selection.is_resizing(), |this| {

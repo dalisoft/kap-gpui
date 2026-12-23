@@ -43,13 +43,17 @@ objc2-app-kit = "0.3"
 [target.'cfg(target_os = "windows")'.dependencies]
 global-hotkey = "0.11"
 windows-registry = "0.6"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { workspace = true, features = ["x11", "wayland"] }
 global-hotkey = "0.11"
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
-x11rb = { version = "0.13", features = ["shape"] }
+x11rb = { version = "0.13", features = ["randr", "shape"] }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
