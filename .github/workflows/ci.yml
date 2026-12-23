@@ -55,8 +55,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macOS Apple silicon, os: macos-latest, target: aarch64-apple-darwin, test: true }
-          - { name: macOS Intel, os: macos-latest, target: x86_64-apple-darwin, test: false }
+          # Both on Intel: GitHub often has no Apple silicon runner and cancels the job after 15 minutes
+          # (https://github.com/orgs/community/discussions/211885).
+          - { name: macOS Apple silicon, os: macos-15-intel, target: aarch64-apple-darwin, test: false }
+          - { name: macOS Intel, os: macos-15-intel, target: x86_64-apple-darwin, test: true }
           - { name: Linux, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, test: true }
           - { name: Windows, os: windows-latest, target: x86_64-pc-windows-msvc, test: true }
     runs-on: ${{ matrix.os }}

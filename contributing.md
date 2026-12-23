@@ -19,6 +19,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+GitHub Actions runs these on Linux, Windows and Intel Macs. For Apple silicon it only builds the package, because GitHub has too few of those machines, so run the tests on such a Mac before you push.
+
 ## Commit
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org), because the version and the release notes are made from them:
