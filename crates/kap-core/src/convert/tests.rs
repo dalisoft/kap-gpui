@@ -48,7 +48,7 @@ fn options(format: Format, input: &str, size: (u32, u32), trim: (f64, f64)) -> C
 }
 
 fn software() -> Tools {
-    Tools::find(false).unwrap()
+    Tools::find(false, &CancelToken::new()).unwrap()
 }
 
 /// Converts in an empty folder and checks that only the export remains in it.

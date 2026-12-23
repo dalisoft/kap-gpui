@@ -9,12 +9,19 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        mpsc::{self, RecvTimeoutError},
+    },
     time::{Duration, Instant},
 };
 
 /// Generous, because the first use of a GPU driver can take seconds.
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a wait for the detection looks at the cancel token, which can't wake it.
+const CANCEL_CHECK: Duration = Duration::from_millis(100);
+
+static DETECTED: OnceLock<Detected> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -95,12 +102,39 @@ pub(crate) struct Detected {
 
 /// Detected once per process and cached. Blocking.
 pub fn detect() -> &'static Hardware {
-    &detected().hardware
+    &DETECTED.get_or_init(run_detection).hardware
 }
 
-pub(crate) fn detected() -> &'static Detected {
-    static DETECTED: OnceLock<Detected> = OnceLock::new();
-    DETECTED.get_or_init(|| match ffmpeg::ffmpeg_path() {
+/// Waits for the detection. After a cancellation it continues, for the next caller.
+pub(crate) fn detected(cancel: &CancelToken) -> Result<&'static Detected> {
+    wait_for(&DETECTED, run_detection, cancel)
+}
+
+/// Fills `cell` on another thread. The cell runs only one `init` at a time and keeps its result.
+fn wait_for<T: Send + Sync>(
+    cell: &'static OnceLock<T>,
+    init: fn() -> T,
+    cancel: &CancelToken,
+) -> Result<&'static T> {
+    if let Some(value) = cell.get() {
+        return Ok(value);
+    }
+    cancel.check()?;
+    let (sender, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(cell.get_or_init(init));
+    });
+    loop {
+        match done.recv_timeout(CANCEL_CHECK) {
+            Ok(value) => return Ok(value),
+            Err(RecvTimeoutError::Timeout) => cancel.check()?,
+            Err(RecvTimeoutError::Disconnected) => panic!("the detection panicked"),
+        }
+    }
+}
+
+fn run_detection() -> Detected {
+    match ffmpeg::ffmpeg_path() {
         Ok(ffmpeg) => {
             let started = Instant::now();
             let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
@@ -112,7 +146,7 @@ pub(crate) fn detected() -> &'static Detected {
             log::warn!("Hardware detection skipped: {error}");
             Detected::default()
         }
-    })
+    }
 }
 
 /// In order of preference.
@@ -717,6 +751,40 @@ mod tests {
         let found = detect();
         println!("{found:?}");
         assert_eq!(detect(), found);
+    }
+
+    #[test]
+    fn a_canceled_wait_keeps_the_detection_for_the_next() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CELL: OnceLock<u32> = OnceLock::new();
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        fn slow() -> u32 {
+            RUNS.fetch_add(1, Ordering::Relaxed);
+            drop(GATE.lock().unwrap());
+            7
+        }
+
+        let running = GATE.lock().unwrap();
+        let cancel = CancelToken::new();
+        std::thread::scope(|scope| {
+            let wait = scope.spawn(|| wait_for(&CELL, slow, &cancel));
+            while RUNS.load(Ordering::Relaxed) == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let canceled = Instant::now();
+            cancel.cancel();
+            assert!(wait.join().unwrap().unwrap_err().is_canceled());
+            assert!(canceled.elapsed() < Duration::from_millis(500));
+        });
+
+        // The next export joins the same run instead of starting another.
+        let next = std::thread::spawn(|| wait_for(&CELL, slow, &CancelToken::new()).copied());
+        std::thread::sleep(CANCEL_CHECK * 2);
+        assert!(!next.is_finished());
+        drop(running);
+        assert_eq!(next.join().unwrap().unwrap(), 7);
+        assert_eq!(RUNS.load(Ordering::Relaxed), 1);
     }
 
     /// A stand-in for FFmpeg that lists every encoder, logs each test and then runs `body`.

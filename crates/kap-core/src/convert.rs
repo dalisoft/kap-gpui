@@ -38,8 +38,11 @@ pub fn convert(
     cancel: &CancelToken,
 ) -> Result<PathBuf> {
     let accelerated = matches!(options.format, Format::Mp4 | Format::Hevc | Format::Av1);
-    Tools::find(accelerated && (settings.hardware_encode || settings.hardware_decode))?
-        .convert(options, settings, output, progress, cancel)
+    Tools::find(
+        accelerated && (settings.hardware_encode || settings.hardware_decode),
+        cancel,
+    )?
+    .convert(options, settings, output, progress, cancel)
 }
 
 /// Trims and scales without changing format, for edit plugins.
@@ -50,7 +53,7 @@ pub fn crop(
     progress: OnProgress,
     cancel: &CancelToken,
 ) -> Result<PathBuf> {
-    Tools::find(settings.hardware_decode)?.crop(options, settings, output, progress, cancel)
+    Tools::find(settings.hardware_decode, cancel)?.crop(options, settings, output, progress, cancel)
 }
 
 /// Runs ffmpeg with a plugin's own arguments.
@@ -65,7 +68,7 @@ pub fn run_ffmpeg(
     cancel: &CancelToken,
 ) -> Result<()> {
     let args: Vec<_> = args.iter().map(OsString::from).collect();
-    Tools::find(false)?.ffmpeg(&args, duration, label, progress, cancel)
+    Tools::find(false, cancel)?.ffmpeg(&args, duration, label, progress, cancel)
 }
 
 /// What one export may use. Separate from the environment so that tests can replace parts.
@@ -87,13 +90,13 @@ enum Encoder {
 }
 
 impl Tools {
-    fn find(detect: bool) -> Result<Self> {
+    fn find(detect: bool, cancel: &CancelToken) -> Result<Self> {
         Ok(Self {
             ffmpeg: ffmpeg::ffmpeg_path()?,
             ffprobe: ffmpeg::ffprobe_path().ok(),
             gifsicle: ffmpeg::gifsicle_path(),
             detected: if detect {
-                hw::detected().clone()
+                hw::detected(cancel)?.clone()
             } else {
                 Detected::default()
             },
