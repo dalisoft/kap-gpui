@@ -26,6 +26,9 @@ const JS_STACK: usize = 4 * 1024 * 1024;
 /// How long a canceled plugin may run its own cleanup.
 const GRACE: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(20);
+/// Far above what a plugin with many dependencies needs, but keeps a runaway one from taking all
+/// memory. Counts the JavaScript heap, not file and network data still owned by Rust.
+const MEMORY_LIMIT: usize = 2048 * 1024 * 1024;
 
 pub enum Payload {
     None,
@@ -295,7 +298,7 @@ pub struct Engine {
     // Dropped in this order: values, context, runtime.
     entry: Entry,
     context: Context,
-    _runtime: Runtime,
+    runtime: Runtime,
     state: Rc<State>,
     events: mpsc::Receiver<Event>,
     watch: Rc<Watch>,
@@ -330,6 +333,7 @@ impl Engine {
     ) -> Result<Self> {
         let runtime = Runtime::new().map_err(js_error)?;
         runtime.set_max_stack_size(JS_STACK);
+        runtime.set_memory_limit(MEMORY_LIMIT);
         let watch = Rc::new(Watch {
             cancel: environment.cancel.clone(),
             canceled_at: Cell::new(None),
@@ -380,7 +384,7 @@ impl Engine {
         Ok(Self {
             entry,
             context,
-            _runtime: runtime,
+            runtime,
             state,
             events,
             watch,
@@ -417,9 +421,17 @@ impl Engine {
                     Ok(serde_json::from_str(&outcome.text)?)
                 } else if outcome.canceled {
                     Err(Error::Canceled)
+                } else if is_out_of_memory(&outcome.text) || self.memory_is_full() {
+                    log::warn!("{}: {}", self.state.environment.name, outcome.text);
+                    Err(self.too_much_memory())
                 } else {
                     Err(Error::other(outcome.text))
                 }
+            }
+            // Without memory it can't even report that.
+            (_, None) if self.memory_is_full() => {
+                self.stop();
+                Err(self.too_much_memory())
             }
             (Pumped::Expired, None) => {
                 self.stop();
@@ -436,6 +448,18 @@ impl Engine {
                 )))
             }
         }
+    }
+
+    fn memory_is_full(&self) -> bool {
+        let usage = self.runtime.memory_usage();
+        usage.malloc_limit > 0 && usage.malloc_size >= usage.malloc_limit / 10 * 9
+    }
+
+    fn too_much_memory(&self) -> Error {
+        Error::other(format!(
+            "The plugin “{}” used too much memory",
+            self.state.environment.pretty_name
+        ))
     }
 
     /// Lets work the plugin left behind finish, such as a detached request.
@@ -571,7 +595,12 @@ impl Engine {
                         return;
                     }
                     if let Ok(value) = error.into_value(&ctx) {
-                        log::warn!("{}: {}", self.state.environment.name, describe(&ctx, value));
+                        let text = describe(&ctx, value);
+                        log::warn!("{}: {text}", self.state.environment.name);
+                        // JavaScript can't catch it, so no promise reports it either.
+                        if is_out_of_memory(&text) {
+                            self.state.settle(false, text, false);
+                        }
                     }
                 }
             });
@@ -651,6 +680,12 @@ enum Pumped {
     Expired,
     /// Nothing left that could make progress.
     Idle,
+}
+
+/// QuickJS's own error for a failed allocation. It throws `null` when even that doesn't fit.
+fn is_out_of_memory(text: &str) -> bool {
+    let title = text.lines().next().unwrap_or_default();
+    title.trim_end().ends_with("out of memory")
 }
 
 fn describe<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> String {
@@ -758,4 +793,67 @@ pub fn info(environment: &Environment) -> String {
         "builtinModules": resolve::SUPPORTED,
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoHost;
+    impl Host for NoHost {
+        fn copy_to_clipboard(&self, _: &str) {}
+        fn notify(&self, _: &str, _: &str) {}
+        fn open_url(&self, _: &str) {}
+        fn reveal(&self, _: &std::path::Path) {}
+    }
+
+    /// Runs `code` as a share action with little memory.
+    fn run(code: &str) -> Result<serde_json::Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("index.js");
+        let service =
+            format!("exports.shareServices = [{{title: 'T', action: async () => {{ {code} }}}}];");
+        std::fs::write(&entry, service).unwrap();
+        let resolver = Resolver::new(dir.path()).unwrap();
+        let entry = resolve::canonicalize(&entry).unwrap();
+        let environment = Environment {
+            name: "kap-test".into(),
+            pretty_name: "test".into(),
+            data_dir: dir.path().into(),
+            config_path: dir.path().join("config.json"),
+            resolver: Arc::new(resolver),
+            host: Arc::new(NoHost),
+            deep_links: Arc::default(),
+            cancel: CancelToken::new(),
+            file_path: None,
+            convert: None,
+            progress: None,
+        };
+        let request = json!({"action": "share", "service": "T", "entry": entry});
+        let (sender, result) = mpsc::channel();
+        crate::session::spawn(move || {
+            let engine = Engine::new(environment).unwrap();
+            engine.runtime.set_memory_limit(32 * 1024 * 1024);
+            let _ = sender.send(engine.run(&request, Some(Duration::from_secs(60))));
+        });
+        result.recv().unwrap()
+    }
+
+    #[test]
+    fn too_much_memory_is_a_plugin_error() {
+        let expected = "The plugin “test” used too much memory";
+        for code in [
+            // One large allocation, many small ones that stay reachable, and outside any `try`.
+            "new Uint8Array(64 * 1024 * 1024);",
+            "await null; new Uint8Array(64 * 1024 * 1024);",
+            "await new Promise(() => setTimeout(() => new Uint8Array(64 * 1024 * 1024), 1));",
+            "globalThis.kept = []; for (;;) kept.push({a: [kept.length]});",
+            "globalThis.kept = []; await new Promise(() => setTimeout(() => { for (;;) kept.push('x' + kept.length); }, 1));",
+            "const parts = []; for (;;) parts.push('é'.repeat(1024 * 1024));",
+        ] {
+            assert_eq!(run(code).unwrap_err().to_string(), expected, "{code}");
+        }
+        // Freed memory is usable again.
+        run("for (let i = 0; i < 100; i++) new Uint8Array(8 * 1024 * 1024);").unwrap();
+    }
 }
