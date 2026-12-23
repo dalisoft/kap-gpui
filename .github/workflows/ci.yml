@@ -1,0 +1,154 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Releases must not be stopped halfway.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # dalisoft/release-me, pinned because it gets write access to the repository.
+  RELEASE_ME: bc92f9b71f68f0cf2d81f0807247f471a39d113c
+  # Remove --pre-release when the app is ready for everyone.
+  RELEASE_OPTIONS: --pre-release
+
+jobs:
+  version:
+    name: Commits and version
+    runs-on: ubuntu-latest
+    outputs:
+      next: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check the commit messages
+        if: github.event_name == 'pull_request'
+        run: scripts/check-commits.sh "origin/${{ github.base_ref }}..${{ github.event.pull_request.head.sha }}"
+      - uses: actions/checkout@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          repository: dalisoft/release-me
+          ref: ${{ env.RELEASE_ME }}
+          path: .release-me
+      - name: Find the next version
+        id: next
+        if: github.ref == 'refs/heads/main'
+        run: |
+          log=$(bash .release-me/release.sh --plugins=git --dry-run $RELEASE_OPTIONS)
+          echo "$log"
+          version=$(sed -n 's/.*Skipped Git tag \[v\(.*\)\] in DRY-RUN mode.*/\1/p' <<<"$log")
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "Next release: ${version:-none}" >>"$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: ${{ matrix.name }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS Apple silicon, os: macos-latest, target: aarch64-apple-darwin, test: true }
+          - { name: macOS Intel, os: macos-latest, target: x86_64-apple-darwin, test: false }
+          - { name: Linux, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, test: true }
+          - { name: Windows, os: windows-latest, target: x86_64-pc-windows-msvc, test: true }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      KAP_TARGET: ${{ matrix.target }}
+      KAP_CACHE_DIR: ${{ github.workspace }}/target/kap-tools
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config cmake clang libclang-dev mold \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev \
+            libfontconfig-dev libfreetype-dev libasound2-dev libvulkan1 mesa-vulkan-drivers xvfb
+      - name: Install Rust
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "$KAP_TARGET"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ matrix.target }}-
+      - name: Set the release version
+        if: needs.version.outputs.next
+        run: scripts/set-version.sh "${{ needs.version.outputs.next }}"
+      - name: Check the format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - name: Fetch ffmpeg and gifsicle
+        if: matrix.test
+        run: |
+          scripts/fetch-tools.sh "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          dir=$PWD suffix=
+          if [ "$RUNNER_OS" = Windows ]; then dir=$(cygpath -m "$PWD") suffix=.exe; fi
+          {
+            echo "KAP_FFMPEG=$dir/ffmpeg$suffix"
+            echo "KAP_FFPROBE=$dir/ffprobe$suffix"
+            echo "KAP_GIFSICLE=$dir/gifsicle$suffix"
+          } >>"$GITHUB_ENV"
+      - name: Lint
+        if: matrix.test
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        if: matrix.test
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a cargo test --workspace --locked
+          else cargo test --workspace --locked; fi
+      - name: Package
+        run: scripts/package.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Kap-${{ matrix.target }}
+          path: dist/Kap-*
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: [version, build]
+    if: github.ref == 'refs/heads/main' && needs.version.outputs.next
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v7
+        with:
+          repository: dalisoft/release-me
+          ref: ${{ env.RELEASE_ME }}
+          path: .release-me
+      - uses: actions/download-artifact@v8
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Create the tag and the release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NEXT: ${{ needs.version.outputs.next }}
+        run: |
+          # The commit that was built, even if main has moved on.
+          git checkout -B main "$GITHUB_SHA"
+          bash .release-me/release.sh --plugins=git,github-release $RELEASE_OPTIONS
+          (cd packages && sha256sum Kap-* >SHA256SUMS)
+          gh release upload "v$NEXT" packages/*
