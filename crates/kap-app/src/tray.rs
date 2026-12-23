@@ -7,8 +7,12 @@ use crate::{
     state::AppState,
 };
 use async_channel::Sender;
-use gpui::{App, Global};
-use std::{cell::RefCell, rc::Rc};
+use gpui::{App, Global, Task};
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+    time::Duration,
+};
 
 enum Event {
     /// Left click, or whatever the desktop uses to activate the icon.
@@ -24,15 +28,36 @@ enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Glyph {
     Idle,
-    Recording,
+    /// A step of the ring that closes when recording starts.
+    Recording(usize),
     Paused,
 }
 
+/// Every step of the ring in the size for sharp displays.
+const RING: [&[u8]; 64] = {
+    macro_rules! steps {
+        ($($step:literal)*) => {
+            [$(include_bytes!(concat!(
+                "../../../static/menubar-loading/loading_000", $step, "Template@2x.png"
+            ))),*]
+        };
+    }
+    steps!("00" "01" "02" "03" "04" "05" "06" "07" "08" "09" "10" "11" "12" "13" "14" "15" "16" "17" "18" "19" "20" "21" "22" "23" "24" "25" "26" "27" "28" "29" "30" "31" "32" "33" "34" "35" "36" "37" "38" "39" "40" "41" "42" "43" "44" "45" "46" "47" "48" "49" "50" "51" "52" "53" "54" "55" "56" "57" "58" "59" "60" "61" "62" "63")
+};
+const RING_STEP: Duration = Duration::from_millis(20);
+
 impl Glyph {
+    /// The ring moves where changing the icon is cheap.
+    const FIRST: Self = Self::Recording(if cfg!(target_os = "linux") {
+        RING.len() - 1
+    } else {
+        0
+    });
+
     fn for_phase(phase: Phase) -> Self {
         match phase {
             Phase::Idle | Phase::Starting => Self::Idle,
-            Phase::Recording | Phase::Stopping => Self::Recording,
+            Phase::Recording | Phase::Stopping => Self::FIRST,
             Phase::Paused => Self::Paused,
         }
     }
@@ -40,9 +65,7 @@ impl Glyph {
     fn image(self) -> image::RgbaImage {
         let bytes: &[u8] = match self {
             Self::Idle => include_bytes!("../../../static/menubarDefaultTemplate@2x.png"),
-            Self::Recording => {
-                include_bytes!("../../../static/menubar-loading/loading_00063Template@2x.png")
-            }
+            Self::Recording(step) => RING[step],
             Self::Paused => include_bytes!("../../../static/pauseTemplate@2x.png"),
         };
         image::load_from_memory(bytes)
@@ -73,6 +96,8 @@ fn on_tile(mut icon: image::RgbaImage) -> image::RgbaImage {
 struct Tray {
     icon: platform::Icon,
     glyph: Glyph,
+    /// Moves the ring. Dropped when the icon changes.
+    ring: Option<Task<()>>,
     menu: Vec<Entry>,
 }
 
@@ -105,10 +130,14 @@ pub fn init(cx: &mut App) {
     let tray = Rc::new(RefCell::new(Tray {
         icon,
         glyph: Glyph::Idle,
+        ring: None,
         menu,
     }));
     let refresh = move |cx: &mut App| {
-        tray.borrow_mut().refresh(cx);
+        if tray.borrow_mut().refresh(cx) {
+            let ring = animate(Rc::downgrade(&tray), cx);
+            tray.borrow_mut().ring = Some(ring);
+        }
     };
     let state = AppState::global(cx);
     let (settings, history) = (state.settings.clone(), state.history.clone());
@@ -138,6 +167,16 @@ pub fn init(cx: &mut App) {
     cx.observe(&recorder, move |_, cx| refresh(cx)).detach();
 }
 
+fn animate(tray: Weak<RefCell<Tray>>, cx: &App) -> Task<()> {
+    cx.spawn(async move |cx| {
+        for step in 1..RING.len() {
+            cx.background_executor().timer(RING_STEP).await;
+            let Some(tray) = tray.upgrade() else { return };
+            tray.borrow().icon.set_glyph(Glyph::Recording(step));
+        }
+    })
+}
+
 fn handle(event: Event, cx: &mut App) {
     match event {
         Event::Run(command) => commands::run(command, cx),
@@ -164,15 +203,19 @@ fn handle(event: Event, cx: &mut App) {
 }
 
 impl Tray {
-    fn refresh(&mut self, cx: &App) {
+    /// Returns whether the ring has to start moving.
+    fn refresh(&mut self, cx: &App) -> bool {
         let glyph = Glyph::for_phase(recorder::phase(cx));
-        if glyph != self.glyph {
+        let changed = glyph != self.glyph;
+        if changed {
             self.glyph = glyph;
+            self.ring = None;
             self.icon.set_glyph(glyph);
         }
+        let starts = changed && glyph == Glyph::Recording(0);
         let menu = commands::tray_menu(cx);
         if menu == self.menu {
-            return;
+            return starts;
         }
         // Replacing the menu would not reach one that is open, so the time is updated in place.
         match changed_status(&self.menu, &menu) {
@@ -180,6 +223,7 @@ impl Tray {
             None => self.icon.set_menu(&menu),
         }
         self.menu = menu;
+        starts
     }
 }
 
@@ -561,8 +605,15 @@ mod tests {
     }
 
     #[test]
+    fn every_step_of_the_ring_is_an_icon() {
+        for step in 0..RING.len() {
+            assert_eq!(Glyph::Recording(step).image().dimensions(), (32, 32));
+        }
+    }
+
+    #[test]
     fn tiles_are_opaque_with_a_light_glyph() {
-        for glyph in [Glyph::Idle, Glyph::Recording, Glyph::Paused] {
+        for glyph in [Glyph::Idle, Glyph::Recording(RING.len() - 1), Glyph::Paused] {
             let icon = glyph.image();
             let tile = on_tile(icon.clone());
             assert_eq!(tile.get_pixel(0, 0)[3], 0, "rounded corner");
