@@ -198,7 +198,8 @@ jobs:
       - halt-without-release
       - set-up:
           exe: .exe
-          shell: MSYSTEM=UCRT64 CHERE_INVOKING=1 /c/tools/msys64/usr/bin/bash.exe -l
+          # Its profile changes the folder, so go back to the project before running the script.
+          shell: MSYSTEM=UCRT64 /c/tools/msys64/usr/bin/bash.exe -lc 'cd "$0" && exec bash "$@"' "$PWD"
           packages: |
             choco install msys2 -y --no-progress
             MSYSTEM=UCRT64 /c/tools/msys64/usr/bin/bash.exe -lc 'pacman -S --needed --noconfirm \
