@@ -119,7 +119,8 @@ pub struct Recorder {
     pause_wanted: Arc<AtomicBool>,
     options: Option<CaptureOptions>,
     name: Option<String>,
-    services: Arc<Mutex<Vec<Service>>>,
+    /// Only used on the UI thread: a lock would freeze it while a hook runs.
+    services: Vec<Service>,
     /// `didStartRecording` hooks, which `didStopRecording` must not overtake.
     start_hooks: Option<Task<()>>,
     watcher: Option<Task<()>>,
@@ -169,7 +170,7 @@ pub fn init_with(backend: Arc<dyn Backend>, cx: &mut App) {
         pause_wanted: Arc::default(),
         options: None,
         name: None,
-        services: Arc::default(),
+        services: Vec::new(),
         start_hooks: None,
         watcher: None,
         permission_wait: None,
@@ -266,23 +267,22 @@ pub fn start(target: Target, cx: &mut App) {
 
 /// Collects options, runs plugin hooks and starts the capture.
 async fn launch(target: Target, cx: &mut AsyncApp) -> Result<()> {
-    let (settings, plugins, backend, slot, services, folder) = cx.update(|cx| {
+    let (settings, plugins, backend, slot, folder) = cx.update(|cx| {
         let recorder = Recorder::global(cx).read(cx);
         (
             state::settings(cx).clone(),
             AppState::global(cx).plugins.clone(),
             recorder.backend.clone(),
             recorder.slot.clone(),
-            recorder.services.clone(),
             output_folder(cx),
         )
     });
-    let options = cx
+    let (options, services) = cx
         .background_spawn({
             let backend = backend.clone();
             async move {
-                *lock(&services) = enabled_services(&plugins, &settings.enabled_record_services);
-                Ok::<_, Error>(CaptureOptions {
+                let services = enabled_services(&plugins, &settings.enabled_record_services);
+                let options = CaptureOptions {
                     display_id: display_id(target, backend.as_ref())?,
                     crop: target.crop,
                     fps: if settings.record60fps { 60 } else { 30 },
@@ -293,12 +293,16 @@ async fn launch(target: Target, cx: &mut AsyncApp) -> Result<()> {
                         .then(|| audio_input(settings.audio_input_device_id))
                         .flatten(),
                     output: new_output(folder)?,
-                })
+                };
+                Ok::<_, Error>((options, services))
             }
         })
         .await?;
     cx.update(|cx| {
-        Recorder::global(cx).update(cx, |recorder, _| recorder.options = Some(options.clone()))
+        Recorder::global(cx).update(cx, |recorder, _| {
+            recorder.options = Some(options.clone());
+            recorder.services = services;
+        })
     });
     run_hooks(RecordHook::WillStart, cx).await;
     cx.update(|cx| {
@@ -537,7 +541,7 @@ fn settle(cx: &mut App) {
     let recorder = Recorder::global(cx);
     let quitting = recorder.update(cx, |recorder, cx| {
         recorder.advance(Event::Finished);
-        lock(&recorder.services).clear();
+        recorder.services.clear();
         cx.notify();
         recorder.quitting
     });
@@ -672,7 +676,7 @@ fn enabled_services(plugins: &PluginManager, enabled: &[String]) -> Vec<Service>
 
 /// Runs one hook of every enabled service. A failing plugin never stops the recording.
 async fn run_hooks(hook: RecordHook, cx: &mut AsyncApp) {
-    let (plugins, services, options) = cx.update(|cx| {
+    let (plugins, mut services, options) = cx.update(|cx| {
         let recorder = Recorder::global(cx).read(cx);
         (
             AppState::global(cx).plugins.clone(),
@@ -681,14 +685,14 @@ async fn run_hooks(hook: RecordHook, cx: &mut AsyncApp) {
         )
     });
     let Some(options) = options else { return };
-    if lock(&services).is_empty() {
+    if services.is_empty() {
         return;
     }
     let executor = cx.background_executor().clone();
     let run = cx.background_spawn(async move {
         let mut name = None;
         let mut failures = Vec::new();
-        for service in lock(&services).iter_mut() {
+        for service in &mut services {
             match plugins.record_hook(
                 &service.plugin,
                 &service.title,
@@ -703,16 +707,20 @@ async fn run_hooks(hook: RecordHook, cx: &mut AsyncApp) {
                 Err(error) => failures.push((service.plugin.clone(), error)),
             }
         }
-        (name, failures)
+        (name, services, failures)
     });
     // A plugin that never returns must not keep the recording from being saved.
-    let Ok((name, failures)) = run.with_timeout(Duration::from_secs(60), &executor).await else {
+    let Ok((name, services, failures)) = run.with_timeout(Duration::from_secs(60), &executor).await
+    else {
         return log::error!("Gave up waiting for the {hook:?} hooks");
     };
     cx.update(|cx| {
-        if name.is_some() {
-            Recorder::global(cx).update(cx, |recorder, _| recorder.name = name);
-        }
+        Recorder::global(cx).update(cx, |recorder, _| {
+            recorder.services = services;
+            if name.is_some() {
+                recorder.name = name;
+            }
+        });
         for (plugin, error) in failures {
             host::notify(
                 format!("Something went wrong while using the plugin “{plugin}”"),
