@@ -137,8 +137,7 @@ fn run_detection() -> Detected {
     match ffmpeg::ffmpeg_path() {
         Ok(ffmpeg) => {
             let started = Instant::now();
-            let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-            let found = detect_with(&ffmpeg, os, arch, &render_nodes());
+            let found = detect_with(&ffmpeg, std::env::consts::OS, &render_nodes());
             log::info!("Detected {found:?} in {:?}", started.elapsed());
             found
         }
@@ -165,10 +164,10 @@ fn encode_candidates(os: &str) -> &'static [Backend] {
     }
 }
 
-fn decode_candidates(os: &str, arch: &str) -> &'static [Backend] {
+fn decode_candidates(os: &str) -> &'static [Backend] {
     match os {
-        // Kap only ever used hardware decoding on Apple Silicon.
-        "macos" if arch == "aarch64" => &[Backend::VideoToolbox],
+        // On Intel Macs this is Quick Sync, the AMD graphics or the T2 chip.
+        "macos" => &[Backend::VideoToolbox],
         "windows" => &[Backend::Nvenc, Backend::QuickSync, Backend::Amf],
         "linux" => &[Backend::Nvenc, Backend::QuickSync, Backend::Vaapi],
         _ => &[],
@@ -213,7 +212,9 @@ pub(crate) fn upload_filter(backend: Backend, size: Option<(u32, u32)>) -> Optio
 
 /// Constant quality, near x264/x265 defaults and VideoToolbox's `-q:v 50`.
 ///
-/// The VideoToolbox arguments are the ones Kap 3.x shipped. The quality numbers of the other
+/// The VideoToolbox arguments are the ones Kap 3.x shipped. FFmpeg refuses `-q:v` on Intel Macs, so
+/// their test encode fails and Kap uses software. A fixed bitrate would work there, but one that
+/// suits every recording makes files several times larger. The quality numbers of the other
 /// backends come from the scales in FFmpeg's documentation; they are NOT yet measured on a GPU.
 pub(crate) fn encoder_args(backend: Backend, codec: Codec) -> Vec<OsString> {
     let encoder = format!("{}_{}", codec.name(), backend.suffix());
@@ -317,8 +318,8 @@ fn decode_method(backend: Backend) -> (&'static str, &'static str) {
 
 /// Runs a few probes at once, never more than one encode per codec next to the decoder sample,
 /// which is encoded in software.
-fn detect_with(ffmpeg: &Path, os: &str, arch: &str, nodes: &[PathBuf]) -> Detected {
-    let decoders = decode_candidates(os, arch);
+fn detect_with(ffmpeg: &Path, os: &str, nodes: &[PathBuf]) -> Detected {
+    let decoders = decode_candidates(os);
     let dir = tempfile::tempdir()
         .inspect_err(|error| log::warn!("Hardware decoding not tested: {error}"))
         .ok();
@@ -702,8 +703,7 @@ pub(crate) mod tests {
         assert_eq!(encode_candidates("macos"), [VideoToolbox]);
         assert_eq!(encode_candidates("windows"), [Nvenc, QuickSync, Amf]);
         assert_eq!(encode_candidates("linux"), [Nvenc, QuickSync, Vaapi, Amf]);
-        assert!(decode_candidates("macos", "x86_64").is_empty());
-        assert_eq!(decode_candidates("macos", "aarch64"), [VideoToolbox]);
+        assert_eq!(decode_candidates("macos"), [VideoToolbox]);
     }
 
     /// FFmpeg parses options before it opens the device, so this works without a GPU.
@@ -839,7 +839,7 @@ cd '{0}'
 esac"#,
         );
         let nodes = ["/dev/dri/renderD128", "/dev/dri/renderD129"].map(PathBuf::from);
-        let found = detect_with(&script, "linux", "x86_64", &nodes);
+        let found = detect_with(&script, "linux", &nodes);
         assert_eq!(
             found.hardware,
             Hardware {
@@ -851,7 +851,7 @@ esac"#,
         );
         assert_eq!(found.vaapi_device, Some(nodes[1].clone()));
         assert_eq!(
-            detect_with(&script, "windows", "x86_64", &[]).hardware,
+            detect_with(&script, "windows", &[]).hardware,
             Hardware::default()
         );
     }
@@ -868,7 +868,7 @@ esac"#,
 esac"#,
         );
         let nodes = ["/dev/dri/renderD128", "/dev/dri/renderD129"].map(PathBuf::from);
-        let found = detect_with(&script, "linux", "x86_64", &nodes);
+        let found = detect_with(&script, "linux", &nodes);
         assert_eq!(found.hardware.h264, Some(Backend::Vaapi));
         assert_eq!(found.hardware.hevc, None);
         assert_eq!(found.vaapi_device, Some(nodes[1].clone()));
@@ -879,7 +879,7 @@ esac"#,
     fn skips_backends_without_a_render_node() {
         let dir = tempfile::tempdir().unwrap();
         let script = fake_ffmpeg(dir.path(), "exit 1");
-        let found = detect_with(&script, "linux", "x86_64", &[]);
+        let found = detect_with(&script, "linux", &[]);
         assert_eq!(found.hardware, Hardware::default());
         let log = log(dir.path());
         assert_eq!(log.lines().count(), 3, "{log}");
@@ -898,12 +898,12 @@ mkdir session || exit 1
 sleep 0.1
 rmdir session"#,
         );
-        for (os, arch, backend) in [
-            ("macos", "aarch64", Backend::VideoToolbox),
-            ("windows", "x86_64", Backend::Nvenc),
+        for (os, backend) in [
+            ("macos", Backend::VideoToolbox),
+            ("windows", Backend::Nvenc),
         ] {
             assert_eq!(
-                detect_with(&script, os, arch, &[]).hardware,
+                detect_with(&script, os, &[]).hardware,
                 Hardware {
                     h264: Some(backend),
                     hevc: Some(backend),
@@ -924,7 +924,7 @@ rmdir session"#,
                 dir.path(),
                 &format!(r#"case "$*" in {broken}) exit 1;; esac"#),
             );
-            let found = detect_with(&script, "macos", "aarch64", &[]);
+            let found = detect_with(&script, "macos", &[]);
             assert_eq!(found.hardware.h264, Some(Backend::VideoToolbox));
             assert_eq!(found.hardware.decode, None, "{broken}");
         }
