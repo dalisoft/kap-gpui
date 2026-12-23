@@ -72,8 +72,11 @@ impl Session {
         self.stop.is_canceled()
     }
 
+    /// The only way to end a session from outside: canceling its token alone wouldn't wake it.
     pub fn stop(&self) {
         self.stop.cancel();
+        // Fails when it already ended.
+        let _ = self.sender.send(Event::Wake);
     }
 }
 

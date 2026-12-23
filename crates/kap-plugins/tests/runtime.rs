@@ -3,6 +3,9 @@
 mod common;
 
 use common::*;
+use kap_core::CaptureOptions;
+use kap_plugins::RecordHook;
+use std::{fs, time::Duration};
 
 #[test]
 fn lazy_globals_act_like_plain_ones() {
@@ -69,4 +72,70 @@ fn timers_keep_their_order() {
         "#,
     );
     result.unwrap();
+}
+
+#[test]
+fn callbacks_added_by_jobs_run_at_once() {
+    let (result, _) = Fixture::new().share(
+        r#"
+        const start = Date.now();
+        for (let index = 0; index < 100; index++) {
+            await new Promise(resolve => Promise.resolve().then(() => process.nextTick(() => setImmediate(resolve))));
+        }
+        // Each took one 20 ms wait of the event loop.
+        assert.ok(Date.now() - start < 1000);
+        "#,
+    );
+    result.unwrap();
+}
+
+#[test]
+fn sessions_run_timers_between_hooks_and_end_when_replaced() {
+    let fixture = Fixture::new();
+    let log = fixture.dir.path().join("log");
+    fixture.plugin(
+        "kap-ticks",
+        &[(
+            "index.js",
+            &format!(
+                "let run; exports.recordServices = [{{title: 'Ticks', willStartRecording() {{ run = Date.now(); setInterval(() => require('fs').appendFileSync({:?}, run + '\\n'), 5); }}, didStopRecording() {{}}}}];",
+                log.display().to_string()
+            ),
+        )],
+    );
+    let options = CaptureOptions {
+        display_id: 1,
+        crop: None,
+        fps: 30,
+        show_cursor: true,
+        highlight_clicks: false,
+        audio_input: None,
+        output: "out.mp4".into(),
+    };
+    let start = || {
+        let hook = RecordHook::WillStart;
+        let state = serde_json::json!({});
+        let result = fixture
+            .plugins
+            .record_hook("kap-ticks", "Ticks", hook, &options, state);
+        result.unwrap();
+    };
+    let runs = || {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        text.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    start();
+    wait_for("timers between hooks", || runs().len() > 5);
+    let first = runs()[0].clone();
+    // Ends the first session.
+    start();
+    wait_for("the second session", || runs().iter().any(|r| *r != first));
+    std::thread::sleep(Duration::from_millis(100));
+    let before = runs().iter().filter(|run| **run == first).count();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        runs().iter().filter(|run| **run == first).count(),
+        before,
+        "the replaced session still runs"
+    );
 }

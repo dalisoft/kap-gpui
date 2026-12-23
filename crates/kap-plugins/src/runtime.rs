@@ -40,6 +40,8 @@ pub enum Event {
     },
     /// Wakes a record session: a hook to run.
     Command(crate::session::Command),
+    /// Wakes a record session to look at its cancel token.
+    Wake,
 }
 
 /// Sends events of one operation from any thread.
@@ -433,21 +435,27 @@ impl Engine {
         self.watch.deadline.set(None);
     }
 
-    /// Runs events until the next command arrives or every sender is gone.
+    /// Runs events until the next command arrives or `stop` is canceled. Sleeps in between: a
+    /// recording may take hours, so whoever cancels `stop` has to send `Event::Wake`.
     pub fn next_command(&self, stop: &CancelToken) -> Option<crate::session::Command> {
         loop {
             if stop.is_canceled() || self.dead.get() {
                 return None;
             }
             // Between hooks each turn of leftover work gets a limit, not the wait.
-            self.watch
-                .deadline
-                .set(Some(Instant::now() + Duration::from_secs(10)));
-            let wait = self.turn();
-            match self
-                .events
-                .recv_timeout(wait.unwrap_or(POLL * 5).min(POLL * 5))
-            {
+            let limit = || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                self.watch.deadline.set(Some(deadline));
+            };
+            limit();
+            let event = match self.turn() {
+                // The plugin may have canceled itself.
+                _ if stop.is_canceled() => return None,
+                Some(wait) => self.events.recv_timeout(wait),
+                None => self.events.recv().map_err(Into::into),
+            };
+            limit();
+            match event {
                 Ok(Event::Command(command)) => return Some(command),
                 Ok(event) => self.dispatch(event),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -472,9 +480,7 @@ impl Engine {
             if wait.is_none() && !self.is_busy() {
                 return Pumped::Idle;
             }
-            // The token has no waker, so look at it regularly.
-            let wait = wait.unwrap_or(POLL).min(POLL);
-            match self.events.recv_timeout(wait) {
+            match self.next_event(wait) {
                 Ok(event) => {
                     self.dispatch(event);
                     // Handle bursts, e.g. output of a child, without a timer check for each.
@@ -488,6 +494,26 @@ impl Engine {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Pumped::Idle,
+            }
+        }
+    }
+
+    /// Waits for an event, the next timer or a reason to stop.
+    fn next_event(
+        &self,
+        timer: Option<Duration>,
+    ) -> std::result::Result<Event, mpsc::RecvTimeoutError> {
+        let until = timer.map(|wait| Instant::now() + wait);
+        loop {
+            // The token has no waker, so look at it regularly. JavaScript has nothing to do then.
+            let left = until.map(|at| at.saturating_duration_since(Instant::now()));
+            let result = self.events.recv_timeout(left.unwrap_or(POLL).min(POLL));
+            if !matches!(result, Err(mpsc::RecvTimeoutError::Timeout))
+                || until.is_some_and(|at| Instant::now() >= at)
+                || self.watch.must_stop()
+                || self.watch.canceled() && !self.cancel_sent.get()
+            {
+                return result;
             }
         }
     }
@@ -512,14 +538,20 @@ impl Engine {
         Some(Duration::ZERO)
     }
 
-    /// Runs `process.nextTick` callbacks and promise jobs until none are left.
+    /// Runs `process.nextTick` callbacks and promise jobs until none are left. The loops above sleep
+    /// afterwards, so a callback that a job added may not stay behind.
     fn flush(&self) {
+        let mut first = true;
         loop {
             let mut ran = false;
             self.call(&self.entry.run_ticks, |function| {
                 ran = function.call::<_, bool>(())?;
                 Ok(())
             });
+            if !ran && !first {
+                return;
+            }
+            first = false;
             self.context.with(|ctx| {
                 while let Err(error) = ctx.drain_jobs() {
                     if self.watch.must_stop() {
@@ -530,7 +562,7 @@ impl Engine {
                     }
                 }
             });
-            if !ran || self.watch.must_stop() {
+            if self.watch.must_stop() {
                 return;
             }
         }
@@ -546,9 +578,12 @@ impl Engine {
     }
 
     fn dispatch(&self, event: Event) {
-        let Event::Js { id, kind, payload } = event else {
-            log::warn!("{}: dropped a hook", self.state.environment.name);
-            return;
+        let (id, kind, payload) = match event {
+            Event::Js { id, kind, payload } => (id, kind, payload),
+            Event::Command(_) => {
+                return log::warn!("{}: dropped a hook", self.state.environment.name);
+            }
+            Event::Wake => return,
         };
         self.call(&self.entry.dispatch, |function| {
             let ctx = function.ctx().clone();
