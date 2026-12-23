@@ -1,5 +1,8 @@
 # Lints, tests and packages Kap, and releases it from main.
 #
+# As in the original Kap, the build job lints, tests and makes Kap-x64.dmg and Kap-arm64.dmg on a Mac.
+# The others do the same on Linux and Windows.
+#
 # The free plan has 30,000 credits a month. A Mac costs 200 of them per minute and Windows 40, so
 # these run on main only, and only when there is something to release. Linux checks every push.
 # For changes that need no build at all, put [skip ci] in the commit message.
@@ -137,7 +140,25 @@ jobs:
             echo "Next release: $(cat next-version)"
       - persist_to_workspace: { root: ., paths: [next-version] }
 
-  linux:
+  build:
+    macos: { xcode: "26.6" }
+    resource_class: m4pro.medium
+    steps:
+      - checkout
+      - halt-without-release
+      - set-up:
+          packages: brew install cmake ninja pkgconf nasm
+          arches: aarch64 x86_64
+      - check
+      - package: { targets: aarch64-apple-darwin x86_64-apple-darwin }
+      - run: mv packages/*-x86_64.dmg packages/Kap-x64.dmg
+      - run: mv packages/*-aarch64.dmg packages/Kap-arm64.dmg
+      - store_artifacts:
+          path: packages/Kap-x64.dmg
+      - store_artifacts:
+          path: packages/Kap-arm64.dmg
+
+  build-linux:
     # The oldest supported Ubuntu, so that the packages run on it too.
     machine: { image: "ubuntu-2204:current" }
     resource_class: large
@@ -163,8 +184,9 @@ jobs:
           name: Stop unless there is something to release
           command: if [ ! -s next-version ]; then circleci-agent step halt; fi
       - package: { targets: x86_64-unknown-linux-gnu }
+      - store_artifacts: { path: packages }
 
-  windows:
+  build-windows:
     machine: { image: "windows-server-2022-gui:current" }
     resource_class: windows.medium
     shell: bash.exe --login -eo pipefail
@@ -180,18 +202,7 @@ jobs:
               git curl make diffutils perl mingw-w64-ucrt-x86_64-{gcc,clang,cmake,ninja,nasm,pkgconf}'
       - check
       - package: { targets: x86_64-pc-windows-msvc }
-
-  macos:
-    macos: { xcode: "26.6" }
-    resource_class: m4pro.medium
-    steps:
-      - checkout
-      - halt-without-release
-      - set-up:
-          packages: brew install cmake ninja pkgconf nasm
-          arches: aarch64 x86_64
-      - check
-      - package: { targets: aarch64-apple-darwin x86_64-apple-darwin }
+      - store_artifacts: { path: packages }
 
   release:
     docker: [{ image: cimg/base:current }]
@@ -226,13 +237,13 @@ jobs:
             gh release upload "v$next" packages/*
 
 workflows:
-  ci:
+  build:
     jobs:
       - version
-      - linux: { requires: [version] }
-      - windows: { requires: [version], filters: { branches: { only: main } } }
-      - macos: { requires: [version], filters: { branches: { only: main } } }
+      - build: { requires: [version], filters: { branches: { only: main } } }
+      - build-linux: { requires: [version] }
+      - build-windows: { requires: [version], filters: { branches: { only: main } } }
       - release:
-          requires: [linux, windows, macos]
+          requires: [build, build-linux, build-windows]
           context: kap-release
           filters: { branches: { only: main } }
