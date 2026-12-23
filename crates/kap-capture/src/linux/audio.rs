@@ -3,7 +3,11 @@
 use crate::{AudioInput, child};
 use kap_core::{Error, Result};
 use serde::Deserialize;
-use std::{collections::HashMap, io::ErrorKind, path::Path};
+use std::{collections::HashMap, io::ErrorKind, path::Path, time::Duration};
+
+/// `pactl` waits forever for a sound server that accepts connections but doesn't answer, and
+/// recording with a microphone waits for this list.
+const LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 struct Info {
@@ -42,7 +46,8 @@ pub fn audio_inputs() -> Result<Vec<AudioInput>> {
 }
 
 fn pactl<const N: usize>(args: [&str; N]) -> Result<Vec<u8>> {
-    child::run(Path::new("pactl"), &child::args(args)).map_err(|error| match error {
+    let args = child::args(args);
+    child::run_within(Path::new("pactl"), &args, LIMIT).map_err(|error| match error {
         Error::File { source, .. } if source.kind() == ErrorKind::NotFound => Error::other(
             "listing microphones needs `pactl`. Install the package pulseaudio-utils \
              (libpulse on Arch Linux)",

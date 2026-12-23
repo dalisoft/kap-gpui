@@ -10,7 +10,7 @@ use std::{
     ffi::OsString,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -365,10 +365,18 @@ pub(crate) fn run(program: &Path, args: &[OsString]) -> Result<Vec<u8>> {
     let spawned = crate::platform::spawn(command, None);
     #[cfg(target_os = "windows")]
     let spawned = crate::platform::spawn(command);
-    output(program, spawned)
+    output(program, spawned, None)
 }
 
-/// Like `run`, with `fd` open in the tool under the same number.
+/// Like `run`, but kills the tool after `limit`.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_within(program: &Path, args: &[OsString], limit: Duration) -> Result<Vec<u8>> {
+    let command = command(program, args, Stdio::null());
+    output(program, crate::platform::spawn(command, None), Some(limit))
+}
+
+/// Like `run`, with `fd` open in the tool under the same number. For tools that wait for a first
+/// frame, so it gives up as `CaptureChild::start` does.
 #[cfg(target_os = "linux")]
 pub(crate) fn run_with_fd(
     program: &Path,
@@ -376,7 +384,11 @@ pub(crate) fn run_with_fd(
     fd: std::os::fd::OwnedFd,
 ) -> Result<Vec<u8>> {
     let command = command(program, args, Stdio::null());
-    output(program, crate::platform::spawn(command, Some(fd)))
+    output(
+        program,
+        crate::platform::spawn(command, Some(fd)),
+        Some(START_TIMEOUT),
+    )
 }
 
 fn command(program: &Path, args: &[OsString], stdin: Stdio) -> Command {
@@ -389,13 +401,26 @@ fn command(program: &Path, args: &[OsString], stdin: Stdio) -> Command {
     command
 }
 
-fn output(program: &Path, spawned: std::io::Result<Child>) -> Result<Vec<u8>> {
-    let output = spawned
-        .and_then(Child::wait_with_output)
-        .map_err(|source| Error::File {
-            path: program.to_owned(),
-            source,
-        })?;
+fn output(
+    program: &Path,
+    spawned: std::io::Result<Child>,
+    limit: Option<Duration>,
+) -> Result<Vec<u8>> {
+    let failed = |source| Error::File {
+        path: program.to_owned(),
+        source,
+    };
+    let child = spawned.map_err(failed)?;
+    let output = match limit {
+        None => child.wait_with_output().map_err(failed)?,
+        Some(limit) => output_within(child, limit)
+            .map_err(failed)?
+            .ok_or_else(|| Error::Process {
+                tool: tool_name(program),
+                status: format!("no answer within {} s", limit.as_secs_f32()),
+                stderr: String::new(),
+            })?,
+    };
     if output.status.success() {
         Ok(output.stdout)
     } else {
@@ -405,6 +430,45 @@ fn output(program: &Path, spawned: std::io::Result<Child>) -> Result<Vec<u8>> {
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         })
     }
+}
+
+/// `None` when the child took longer than `limit`. It never outlives this call.
+fn output_within(mut child: Child, limit: Duration) -> std::io::Result<Option<Output>> {
+    // Read on threads that are left alone after a kill, because something that the tool started
+    // may keep the pipes open.
+    fn read(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+        let (sender, bytes) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.map(|mut pipe| pipe.read_to_end(&mut buffer));
+            let _ = sender.send(buffer);
+        });
+        bytes
+    }
+    let deadline = Instant::now() + limit;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let stdout = read(child.stdout.take());
+    let stderr = read(child.stderr.take());
+    // The pipes close when the tool ends, so this doesn't poll while it works.
+    let pipes = (stdout.recv_timeout(left()), stderr.recv_timeout(left()));
+    if let (Ok(stdout), Ok(stderr)) = pipes {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Ok(Some(Output {
+                        status,
+                        stdout,
+                        stderr,
+                    }));
+                }
+                Ok(None) if !left().is_zero() => std::thread::sleep(Duration::from_millis(1)),
+                _ => break,
+            }
+        }
+    }
+    let _ = child.kill();
+    child.wait()?;
+    Ok(None)
 }
 
 /// Starts recorders for one recording. Dropped when the recording ends, so it can hold whatever
@@ -659,6 +723,38 @@ mod tests {
         assert!(audio.windows(2).any(|pair| pair == ["-map", "1:a:0"]));
         // Mono at this bitrate can hang ffmpeg's AAC encoder.
         assert!(audio.windows(2).any(|pair| pair == ["-ac", "2"]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tool_that_never_answers_is_killed() {
+        let run = |script: &str, limit| {
+            let shell = Path::new("/bin/sh");
+            let command = command(shell, &args(["-c", script]), Stdio::null());
+            let child = crate::platform::spawn(command, None).unwrap();
+            let process = format!("/proc/{}", child.id());
+            let started = Instant::now();
+            let result = output(shell, Ok(child), Some(limit));
+            assert!(started.elapsed() < Duration::from_secs(5));
+            // Killed and reaped.
+            assert!(!Path::new(&process).exists());
+            result
+        };
+        let short = Duration::from_millis(200);
+        for script in [
+            // Ignoring the polite signals must not help.
+            "trap '' TERM INT; while :; do sleep 30; done",
+            "exec >&- 2>&-; exec sleep 30",
+        ] {
+            let error = run(script, short).unwrap_err().to_string();
+            assert!(error.contains("no answer within 0.2 s"), "{error}");
+        }
+        // More than a pipe holds, on both pipes.
+        let long = Duration::from_secs(5);
+        let busy = "head -c 300000 /dev/zero >&2; head -c 300000 /dev/zero";
+        assert_eq!(run(busy, long).unwrap().len(), 300_000);
+        let error = run("echo why >&2; exit 3", long).unwrap_err().to_string();
+        assert!(error.contains("why"), "{error}");
     }
 
     #[test]
