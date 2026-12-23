@@ -1,0 +1,89 @@
+//! Screen, window and audio discovery plus recording, one backend per OS.
+
+use kap_core::{CaptureOptions, Rect, Result};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Display {
+    /// macOS: `CGDirectDisplayID`. Elsewhere: stable for the session.
+    pub id: u64,
+    pub name: String,
+    /// Global logical coordinates, origin top-left.
+    pub bounds: Rect,
+    pub scale: f64,
+    pub is_primary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowInfo {
+    pub id: u64,
+    pub app_name: String,
+    pub title: String,
+    /// Global logical coordinates, origin top-left.
+    pub bounds: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioInput {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permission {
+    Granted,
+    Denied,
+}
+
+/// What the current session can do, so the UI hides controls that can't work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    /// False on Wayland, where the desktop portal picks the source and Kap can't draw a cropper
+    /// over a chosen display.
+    pub region_selection: bool,
+    pub window_list: bool,
+    pub highlight_clicks: bool,
+    pub pause: bool,
+}
+
+pub trait Recording: Send {
+    fn pause(&mut self) -> Result<()>;
+    fn resume(&mut self) -> Result<()>;
+    fn is_paused(&self) -> bool;
+    /// Returns the error once if recording ended on its own.
+    fn take_failure(&mut self) -> Option<kap_core::Error>;
+    /// Finalizes the file and returns its path.
+    fn stop(self: Box<Self>) -> Result<PathBuf>;
+}
+
+mod stub;
+use stub as platform;
+
+pub fn capabilities() -> Capabilities {
+    platform::capabilities()
+}
+pub fn permission() -> Permission {
+    platform::permission()
+}
+/// Shows the OS prompt when the OS allows it.
+pub fn request_permission() -> Permission {
+    platform::request_permission()
+}
+pub fn open_permission_settings() -> Result<()> {
+    platform::open_permission_settings()
+}
+pub fn displays() -> Result<Vec<Display>> {
+    platform::displays()
+}
+/// Front to back, without Kap's own windows.
+pub fn windows() -> Result<Vec<WindowInfo>> {
+    platform::windows()
+}
+pub fn audio_inputs() -> Result<Vec<AudioInput>> {
+    platform::audio_inputs()
+}
+/// Blocks until the first frame is being recorded.
+pub fn start(options: CaptureOptions) -> Result<Box<dyn Recording>> {
+    platform::start(options)
+}

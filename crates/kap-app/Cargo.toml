@@ -1,0 +1,22 @@
+[package]
+name = "kap-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kap"
+path = "src/main.rs"
+
+[dependencies]
+kap-core.workspace = true
+kap-capture.workspace = true
+kap-plugins.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-component.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+log.workspace = true
+env_logger = "0.11"

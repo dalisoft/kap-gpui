@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "4.0.0-alpha.1"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/wulkano/kap"
+
+[workspace.dependencies]
+kap-core = { path = "crates/kap-core" }
+kap-capture = { path = "crates/kap-capture" }
+kap-plugins = { path = "crates/kap-plugins" }
+gpui = "0.3.0"
+# Compiles Metal shaders at launch, so building does not need Xcode's optional Metal Toolchain.
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+gpui-component = "1.1.0"
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+log = "0.4"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+strip = true
