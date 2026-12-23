@@ -1,7 +1,7 @@
 # Lints, tests and packages Kap, and releases it from main.
 #
 # As in the original Kap, the build-macos job lints, tests and makes Kap-x64.dmg and Kap-arm64.dmg on a Mac.
-# The others do the same on Linux and Windows.
+# The others do the same on Linux and Windows, all at the same time.
 #
 # The free plan has 30,000 credits a month. A Mac costs 200 of them per minute and Windows 40, so
 # these run on main only, and only when there is something to release. Linux checks every push.
@@ -39,7 +39,8 @@ commands:
       # Runs the build of ffmpeg, which on Windows needs the shell of MSYS2.
       shell: { type: string, default: bash }
       packages: { type: string }
-      arches: { type: string, default: x86_64 }
+      # Whether this is an Apple silicon Mac, which builds for Intel too.
+      apple: { type: boolean, default: false }
     steps:
       - run:
           name: Install Rust
@@ -58,45 +59,79 @@ commands:
             rustup toolchain install
       - run:
           name: Set the release version
-          command: if [ -s next-version ]; then scripts/set-version.sh "$(cat next-version)"; fi
+          command: |
+            # The caches keep their names in a release, which changes the version in Cargo.lock.
+            mkdir -p target
+            cat Cargo.toml Cargo.lock rust-toolchain.toml >target/rust-key
+            cat scripts/build-ffmpeg.sh scripts/fetch-tools.sh >target/tools-key
+            if [ -s next-version ]; then scripts/set-version.sh "$(cat next-version)"; fi
+            # It helps repeated builds of the same files only, and takes much space in the cache.
+            echo 'export CARGO_INCREMENTAL=0' >>"$BASH_ENV"
+      # Each job has caches of its own. A cache never changes, so each is saved as soon as it is complete.
       - restore_cache:
-          keys: ['tools-v1-{{ arch }}-{{ checksum "scripts/build-ffmpeg.sh" }}-{{ checksum "scripts/fetch-tools.sh" }}']
+          name: Restore ffmpeg and gifsicle
+          keys:
+            - 'tools-v2-{{ .Environment.CIRCLE_JOB }}-all-{{ checksum "target/tools-key" }}'
+            - 'tools-v2-{{ .Environment.CIRCLE_JOB }}-aarch64-{{ checksum "target/tools-key" }}'
       - run:
           name: Install what the build of ffmpeg needs
           no_output_timeout: 20m
           command: |
-            if [ -d target/kap-tools ]; then echo "ffmpeg is in the cache"; exit; fi
+            if [ -e target/kap-tools/complete ]; then echo "ffmpeg is in the cache"; exit; fi
             << parameters.packages >>
+      - when:
+          condition: << parameters.apple >>
+          steps:
+            - get-tools: { arch: aarch64, shell: << parameters.shell >> }
+            - save_cache:
+                key: 'tools-v2-{{ .Environment.CIRCLE_JOB }}-aarch64-{{ checksum "target/tools-key" }}'
+                paths: [target/kap-tools]
+      - get-tools: { arch: x86_64, shell: << parameters.shell >> }
       - run:
-          name: Get ffmpeg and gifsicle
-          no_output_timeout: 40m
+          name: Use ffmpeg and gifsicle in the tests
           command: |
-            export KAP_CACHE_DIR="$PWD/target/kap-tools"
-            # The first one is that of this computer, for the tests.
-            for arch in << parameters.arches >>; do
-              << parameters.shell >> scripts/fetch-tools.sh target/tools/$arch "" $arch
-            done
-            set -- << parameters.arches >>
-            cd "target/tools/$1"
+            touch target/kap-tools/complete
+            cd target/tools/$(if << parameters.apple >>; then echo aarch64; else echo x86_64; fi)
             dir=$PWD
             if [ -n "<< parameters.exe >>" ]; then dir=$(cygpath -m "$PWD"); fi
             {
-              echo "export KAP_CACHE_DIR='$KAP_CACHE_DIR'"
               echo "export KAP_FFMPEG='$dir/ffmpeg<< parameters.exe >>'"
               echo "export KAP_FFPROBE='$dir/ffprobe<< parameters.exe >>'"
               echo "export KAP_GIFSICLE='$dir/gifsicle<< parameters.exe >>'"
             } >>"$BASH_ENV"
       - save_cache:
-          key: 'tools-v1-{{ arch }}-{{ checksum "scripts/build-ffmpeg.sh" }}-{{ checksum "scripts/fetch-tools.sh" }}'
+          key: 'tools-v2-{{ .Environment.CIRCLE_JOB }}-all-{{ checksum "target/tools-key" }}'
           paths: [target/kap-tools]
+  get-tools:
+    parameters:
+      arch: { type: string }
+      shell: { type: string }
+    steps:
+      - run:
+          name: Get ffmpeg and gifsicle for << parameters.arch >>
+          no_output_timeout: 40m
+          command: |
+            export KAP_CACHE_DIR="$PWD/target/kap-tools"
+            echo "export KAP_CACHE_DIR='$KAP_CACHE_DIR'" >>"$BASH_ENV"
+            << parameters.shell >> scripts/fetch-tools.sh target/tools/<< parameters.arch >> "" << parameters.arch >>
   check:
     parameters:
       run: { type: string, default: "" }
     steps:
+      - restore_cache:
+          name: Restore the compiled code for the tests
+          keys: ['check-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}']
       - run:
           name: Lint
           no_output_timeout: 30m
           command: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run:
+          name: Compile the tests
+          no_output_timeout: 30m
+          command: cargo test --workspace --locked --no-run
+      - save_cache:
+          key: 'check-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}'
+          paths: [~/.cargo/registry/cache, ~/.cargo/registry/index, ~/.cargo/git/db, target/debug]
       - run:
           name: Test
           no_output_timeout: 30m
@@ -105,6 +140,9 @@ commands:
     parameters:
       targets: { type: string }
     steps:
+      - restore_cache:
+          name: Restore the compiled code for the package
+          keys: ['package-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}']
       - run:
           name: Package
           no_output_timeout: 30m
@@ -115,6 +153,15 @@ commands:
             done
             mkdir packages
             mv dist/Kap-* packages/
+      - save_cache:
+          key: 'package-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}'
+          # Those of the other systems don't exist, which is only a warning.
+          paths:
+            - target/release
+            - target/aarch64-apple-darwin
+            - target/x86_64-apple-darwin
+            - target/x86_64-unknown-linux-gnu
+            - target/x86_64-pc-windows-msvc
       - persist_to_workspace: { root: ., paths: [packages] }
 
 jobs:
@@ -151,7 +198,7 @@ jobs:
             # Homebrew otherwise also upgrades unrelated programs, which can fail.
             export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
             brew install cmake ninja pkgconf nasm
-          arches: aarch64 x86_64
+          apple: true
       - check
       - package: { targets: aarch64-apple-darwin x86_64-apple-darwin }
       - run: mv packages/*-x86_64.dmg packages/Kap-x64.dmg
