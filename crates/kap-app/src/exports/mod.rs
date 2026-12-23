@@ -1,10 +1,90 @@
-use gpui::App;
+//! Exports run on their own, whichever windows are open.
 
-pub fn init(_cx: &mut App) {}
+mod manager;
+mod pipeline;
+mod queue;
+pub mod save;
+mod view;
+
+use crate::ui::{platform::OpenApp, window};
+use gpui::{App, Entity, Global, prelude::*, px, size};
+use kap_core::ConversionOptions;
+use manager::ExportManager;
+use std::{path::PathBuf, sync::Arc};
+
+pub use queue::ExportId;
+
+/// What happens with a converted file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    /// Into the Kaptures folder under a free name.
+    SaveToDisk,
+    /// To a path the user picked, replacing what is there.
+    SaveAs(PathBuf),
+    /// `None` leaves the choice of the application to the system.
+    OpenWith(Option<OpenApp>),
+    Copy,
+    Plugin {
+        plugin: String,
+        service: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportRequest {
+    /// Name of the result, without extension.
+    pub title: String,
+    /// `options.input` is the recording.
+    pub options: ConversionOptions,
+    pub target: Target,
+}
+
+struct Exports(Entity<ExportManager>);
+impl Global for Exports {}
+
+const WINDOW: &str = "exports";
+
+pub fn init(cx: &mut App) {
+    let plugins = crate::state::AppState::global(cx).plugins.clone();
+    set_engine(Arc::new(pipeline::RealEngine(plugins)), cx);
+}
+
+fn set_engine(engine: Arc<dyn pipeline::Engine>, cx: &mut App) {
+    let manager = cx.new(|cx| ExportManager::new(engine, cx));
+    cx.set_global(Exports(manager));
+}
+
+fn manager(cx: &App) -> Option<Entity<ExportManager>> {
+    cx.try_global::<Exports>().map(|exports| exports.0.clone())
+}
+
+/// Queues an export and returns at once. `None` before `init`.
+pub fn add(request: ExportRequest, cx: &mut App) -> Option<ExportId> {
+    let manager = manager(cx)?;
+    Some(manager.update(cx, |manager, cx| manager.add(request, cx)))
+}
 
 /// Shows the exports window, creating it if needed.
-pub fn open(_cx: &mut App) {}
-
-pub fn has_running(_cx: &App) -> bool {
-    false
+pub fn open(cx: &mut App) {
+    let Some(manager) = manager(cx) else { return };
+    let options = window::Options {
+        title: "Exports".into(),
+        size: size(px(420.), px(440.)),
+        min_size: size(px(340.), px(260.)),
+        resizable: true,
+    };
+    window::open_or_focus(WINDOW.into(), options, cx, |window, cx| {
+        cx.new(|cx| view::Exports::new(manager, window, cx))
+    });
 }
+
+fn is_window_active(cx: &mut App) -> bool {
+    window::is_active(&WINDOW.into(), cx)
+}
+
+pub fn has_running(cx: &App) -> bool {
+    manager(cx).is_some_and(|manager| manager.read(cx).has_active())
+}
+
+#[cfg(test)]
+mod tests;
