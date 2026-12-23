@@ -904,7 +904,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| phase(cx)), Phase::Idle);
         assert_eq!(count(&fake.stopped), 1, "what was captured is kept");
-        assert_eq!(cx.windows().len(), 2);
+        assert_eq!(cx.windows().len(), 3, "both errors and the editor");
     }
 
     #[gpui::test]
