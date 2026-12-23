@@ -79,6 +79,47 @@ fn controls_stay_while_the_pointer_is_on_them(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn conversion_replaces_the_editor(cx: &mut TestAppContext) {
+    let (editor, cx) = editor(cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| editor.show_conversion(1, window, cx));
+    });
+    // Nothing moves until the editor has faded out.
+    assert!(cx.debug_bounds("play-bar").is_some());
+    let after_fading = |cx: &mut VisualTestContext| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        cx.run_until_parked();
+    };
+    after_fading(cx);
+    assert!(cx.debug_bounds("play-bar").is_none());
+    let back = cx.debug_bounds("conversion-back").unwrap();
+    assert_eq!(back.size, size(px(24.), px(24.)));
+    cx.simulate_click(back.center(), gpui::Modifiers::default());
+    after_fading(cx);
+    assert!(cx.debug_bounds("play-bar").is_some());
+}
+
+#[gpui::test]
+fn play_bar_moves_between_the_controls(cx: &mut TestAppContext) {
+    let (_, cx) = editor(cx);
+    let idle = cx.debug_bounds("play-bar").unwrap();
+    let window = cx.update(|window, _| window.viewport_size());
+    assert_eq!(idle.size.width, window.width);
+    cx.simulate_mouse_move(
+        gpui::point(idle.center().x, px(100.)),
+        None,
+        gpui::Modifiers::default(),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let shown = cx.debug_bounds("play-bar").unwrap();
+    assert!((shown.size.width - window.width * 0.6).abs() < px(0.5));
+    assert_eq!(idle.center().y - shown.center().y, px(30.));
+}
+
+#[gpui::test]
 fn escape_closes_the_window(cx: &mut TestAppContext) {
     let (_, cx) = editor(cx);
     cx.simulate_keystrokes("escape");
@@ -97,12 +138,13 @@ fn unreadable_file_opens_one_message(cx: &mut TestAppContext) {
 }
 
 #[test]
-fn windows_follow_the_video() {
-    let screen = size(px(1440.), px(900.));
-    let content = |width, height| content_size(Dimensions { width, height }, screen);
-    let wide = content(5120, 1440);
-    let tall = content(720, 1280);
-    assert_eq!(wide.width, px(WIDTH));
-    assert!(wide.height < tall.height);
-    assert_eq!(tall.width, px(MIN_WIDTH));
+fn windows_fit_small_screens() {
+    assert_eq!(
+        content_size(size(px(1440.), px(900.))),
+        size(px(900.), px(554.))
+    );
+    assert_eq!(
+        content_size(size(px(800.), px(500.))),
+        size(px(800.), px(500.))
+    );
 }

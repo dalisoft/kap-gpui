@@ -4,9 +4,11 @@ use super::{
     dimensions::{Dimensions, PERCENTAGES, clamp_fps, max_fps, parse_number},
     player::Player,
     share::Share,
+    widgets::{self, Clear, icons},
 };
 use crate::{
-    exports::{self, ExportRequest, Target, save},
+    dialog,
+    exports::{self, ExportId, ExportRequest, Target, save},
     state,
     ui::{
         catalog::Catalog,
@@ -14,15 +16,16 @@ use crate::{
         window::background,
     },
 };
-use gpui::{Context, Entity, Render, SharedString, Task, Window, div, prelude::*, px};
+use gpui::{
+    Animation, AnimationExt, AnyElement, Bounds, BoxShadow, Context, DispatchPhase, Entity,
+    EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Render, SharedString, Task, TextAlign, Window, anchored,
+    canvas, deferred, div, point, prelude::*, px, rgb,
+};
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable, WindowExt,
-    button::{Button, ButtonVariants},
-    h_flex,
+    ActiveTheme, h_flex,
     input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu, PopupMenuItem},
-    notification::Notification,
-    slider::{Slider, SliderEvent, SliderState},
+    native_menu::NativeMenu,
 };
 use kap_core::{CancelToken, ConversionOptions, EditService, Format, VideoInfo};
 use std::{collections::HashMap, path::PathBuf, time::Duration};
@@ -30,6 +33,36 @@ use std::{collections::HashMap, path::PathBuf, time::Duration};
 pub const HEIGHT: f32 = 48.;
 const ESTIMATE_DELAY: Duration = Duration::from_millis(500);
 const FPS_SAVE_DELAY: Duration = Duration::from_secs(1);
+const SLIDER_WIDTH: Pixels = px(144.);
+const THUMB: Pixels = px(16.);
+
+/// Kap 3's names, which leave out the dot in "H.264".
+fn format_label(format: Format) -> &'static str {
+    match format {
+        Format::Hevc => "MP4 (H265)",
+        Format::Mp4 => "MP4 (H264)",
+        format => format.label(),
+    }
+}
+
+/// The last used format comes first, then Kap 3's order for new users.
+fn format_order(last: Format) -> impl Iterator<Item = Format> {
+    [
+        Format::Hevc,
+        Format::Gif,
+        Format::Mp4,
+        Format::Webm,
+        Format::Av1,
+        Format::Apng,
+    ]
+    .into_iter()
+    .filter(move |format| *format != last)
+    .fold(vec![last], |mut order, format| {
+        order.push(format);
+        order
+    })
+    .into_iter()
+}
 
 pub fn has_sound(format: Format) -> bool {
     !matches!(format, Format::Gif | Format::Apng)
@@ -53,6 +86,29 @@ struct EstimateKey {
     lossy: bool,
 }
 
+/// Picked in one of the option bar's menus.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = kap_editor, no_json)]
+pub enum Choose {
+    Size(Dimensions),
+    Format(Format),
+    Edit(EditService),
+    Share(Share),
+    GetPlugins,
+}
+
+pub enum OptionsEvent {
+    /// The editor shows this export's progress.
+    Converting(ExportId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field {
+    Width,
+    Height,
+    Fps,
+}
+
 pub struct Options {
     file: PathBuf,
     title: SharedString,
@@ -71,7 +127,17 @@ pub struct Options {
     width_input: Entity<InputState>,
     height_input: Entity<InputState>,
     fps_input: Entity<InputState>,
-    fps_slider: Entity<SliderState>,
+    /// The slider above the frame rate, open while its field has the focus.
+    fps_popup: bool,
+    slider: Bounds<Pixels>,
+    sliding: bool,
+    /// The slider was used, so its thumb has a ring.
+    slider_focused: bool,
+    /// The field with an invalid value, plus a count that restarts the animation.
+    shake: Option<(Field, usize)>,
+    shakes: usize,
+    /// Where the focus goes from a field.
+    editor_focus: FocusHandle,
     /// Set while a silent format mutes a video that had sound on.
     muted_by_format: bool,
     save_fps: Option<Task<()>>,
@@ -94,6 +160,7 @@ impl Options {
         title: SharedString,
         info: &VideoInfo,
         player: Entity<Player>,
+        editor_focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -109,22 +176,9 @@ impl Options {
         let width_input = input(source.width, window, cx);
         let height_input = input(source.height, window, cx);
         let fps_input = input(fps, window, cx);
-        let max = max_fps(info.fps);
-        let fps_slider = cx.new(|_| {
-            SliderState::new()
-                .min(super::dimensions::MIN_FPS.min(max) as f32)
-                .max(max as f32)
-                .step(1.)
-                .default_value(fps as f32)
-        });
         for input in [&width_input, &height_input, &fps_input] {
             cx.subscribe_in(input, window, Self::on_input).detach();
         }
-        cx.subscribe_in(&fps_slider, window, |this, _, event, window, cx| {
-            let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
-            this.set_fps(value.start().round() as u32, window, cx);
-        })
-        .detach();
         let catalog = Catalog::global(cx);
         cx.observe_in(&catalog, window, |this, _, _, cx| {
             this.drop_missing_plugins(cx);
@@ -155,7 +209,13 @@ impl Options {
             width_input,
             height_input,
             fps_input,
-            fps_slider,
+            fps_popup: false,
+            slider: Bounds::default(),
+            sliding: false,
+            slider_focused: false,
+            shake: None,
+            shakes: 0,
+            editor_focus,
             muted_by_format: false,
             save_fps: None,
             estimate: Estimate::Hidden,
@@ -178,13 +238,45 @@ impl Options {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let is_fps = *input == self.fps_input;
+        match event {
+            InputEvent::Focus if is_fps => {
+                self.fps_popup = true;
+                self.slider_focused = false;
+                cx.notify();
+            }
+            InputEvent::Blur if is_fps => {
+                self.fps_popup = false;
+                cx.notify();
+            }
+            _ => {}
+        }
         if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
             return;
         }
         let value = parse_number(&input.read(cx).value());
-        if *input == self.fps_input {
+        if is_fps {
+            if value.is_none_or(|fps| clamp_fps(fps, self.source_fps) != fps) {
+                self.start_shaking(Field::Fps);
+            }
             self.set_fps(value.unwrap_or(self.fps), window, cx);
         } else {
+            let (field, max, minimum) = if *input == self.width_input {
+                (
+                    Field::Width,
+                    self.source.width,
+                    self.source.with_width(1).width,
+                )
+            } else {
+                (
+                    Field::Height,
+                    self.source.height,
+                    self.source.with_height(1).height,
+                )
+            };
+            if value.is_none_or(|value| !(minimum..=max).contains(&value)) {
+                self.start_shaking(field);
+            }
             let size = match value {
                 None => self.size,
                 // Leaving a field untouched must not change the other side through rounding.
@@ -198,6 +290,48 @@ impl Options {
             };
             self.set_size(size, window, cx);
         }
+    }
+
+    fn start_shaking(&mut self, field: Field) {
+        self.shakes += 1;
+        self.shake = Some((field, self.shakes));
+    }
+
+    /// Up and down change the number in a field, by ten with Shift. It counts once the field is
+    /// left or confirmed.
+    fn step_field(
+        &mut self,
+        field: Field,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let step = if event.keystroke.modifiers.shift {
+            10
+        } else {
+            1
+        };
+        let (input, max) = match field {
+            Field::Width => (&self.width_input, self.source.width),
+            Field::Height => (&self.height_input, self.source.height),
+            Field::Fps => return,
+        };
+        let Some(value) = parse_number(&input.read(cx).value()) else {
+            return;
+        };
+        let value = match event.keystroke.key.as_str() {
+            "up" => value.saturating_add(step).min(max),
+            "down" => value.saturating_sub(step).max(1),
+            _ => return,
+        };
+        input.update(cx, |input, cx| {
+            input.set_value(value.to_string(), window, cx)
+        });
+        cx.stop_propagation();
+    }
+
+    pub fn fps_popup_is_open(&self) -> bool {
+        self.fps_popup
     }
 
     pub fn set_size(&mut self, size: Dimensions, window: &mut Window, cx: &mut Context<Self>) {
@@ -232,11 +366,6 @@ impl Options {
         self.fps = fps;
         self.fps_input
             .update(cx, |input, cx| input.set_value(fps.to_string(), window, cx));
-        self.fps_slider.update(cx, |slider, cx| {
-            if slider.value().start() != fps as f32 {
-                slider.set_value(fps as f32, window, cx);
-            }
-        });
         self.update_estimate(cx);
         cx.notify();
     }
@@ -399,7 +528,7 @@ impl Options {
                 return;
             };
             let answer = answer.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_in(cx, |this, _, cx| {
                 this.asking = false;
                 cx.notify();
                 match answer {
@@ -411,10 +540,9 @@ impl Options {
                             .unwrap_or_else(|| this.title.to_string());
                         this.add_export(Target::SaveAs(path), title, cx);
                     }
-                    Ok(Err(error)) => window.push_notification(
-                        Notification::error(format!("Could not open the save dialog: {error}")),
-                        cx,
-                    ),
+                    Ok(Err(error)) => {
+                        dialog::error("Could not open the save dialog.", error.to_string(), cx)
+                    }
                     Ok(Ok(None)) | Err(_) => {}
                 }
             });
@@ -431,7 +559,7 @@ impl Options {
             settings.last_format = format;
             settings.share_history.insert(format, share);
         });
-        exports::add(
+        let id = exports::add(
             ExportRequest {
                 title,
                 options: self.conversion(cx),
@@ -439,168 +567,469 @@ impl Options {
             },
             cx,
         );
-        exports::open(cx);
+        if let Some(id) = id {
+            cx.emit(OptionsEvent::Converting(id));
+        }
     }
 
-    fn size_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (this, source, size) = (cx.weak_entity(), self.source, self.size);
-        Button::new("percent")
-            .small()
-            .label(format!("{}%", source.percent_of(size)))
-            .tooltip("Scale")
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
-                PERCENTAGES.into_iter().fold(menu, |menu, percent| {
-                    let option = source.percent(percent);
-                    let name = if percent == 100 {
-                        "Original".to_owned()
-                    } else {
-                        format!("{percent}%")
-                    };
-                    let this = this.clone();
-                    menu.item(
-                        PopupMenuItem::new(format!(
-                            "{} × {} ({name})",
-                            option.width, option.height
-                        ))
-                        .checked(option == size)
-                        .on_click(move |_, window, cx| {
-                            let _ = this.update(cx, |this, cx| this.set_size(option, window, cx));
-                        }),
-                    )
-                })
-            })
+    pub fn choose(&mut self, choice: &Choose, window: &mut Window, cx: &mut Context<Self>) {
+        match choice.clone() {
+            Choose::Size(size) => self.set_size(size, window, cx),
+            Choose::Format(format) => self.set_format(format, window, cx),
+            Choose::Edit(edit) => self.set_edit(Some(edit), cx),
+            Choose::Share(share) => {
+                self.share = share;
+                self.share_chosen = true;
+                cx.notify();
+            }
+            Choose::GetPlugins => crate::preferences::open_plugins(cx),
+        }
     }
 
-    fn format_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (this, current) = (cx.weak_entity(), self.format);
-        Button::new("format")
-            .small()
-            .label(current.label())
-            .tooltip("Format")
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
-                Format::ALL.into_iter().fold(menu, |menu, format| {
-                    let this = this.clone();
-                    menu.item(
-                        PopupMenuItem::new(format.label())
-                            .checked(format == current)
-                            .on_click(move |_, window, cx| {
-                                let _ =
-                                    this.update(cx, |this, cx| this.set_format(format, window, cx));
-                            }),
-                    )
-                })
-            })
+    fn set_edit(&mut self, edit: Option<EditService>, cx: &mut Context<Self>) {
+        self.edit = edit;
+        self.update_estimate(cx);
+        cx.notify();
     }
 
-    fn edit_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let services: Vec<EditService> = self
-            .catalog
+    fn size_menu(&self) -> NativeMenu {
+        let options = PERCENTAGES.map(|percent| (percent, self.source.percent(percent)));
+        let mut menu = NativeMenu::new();
+        if options
+            .iter()
+            .all(|(_, size)| size.width != self.size.width)
+        {
+            menu = menu
+                .menu_with_check("Custom", true, Box::new(Choose::Size(self.size)))
+                .separator();
+        }
+        options.into_iter().fold(menu, |menu, (percent, size)| {
+            let name = if percent == 100 {
+                "Original".to_owned()
+            } else {
+                format!("{percent}%")
+            };
+            menu.menu_with_check(
+                format!("{} x {} ({name})", size.width, size.height),
+                size.width == self.size.width,
+                Box::new(Choose::Size(size)),
+            )
+        })
+    }
+
+    fn format_menu(&self, cx: &gpui::App) -> NativeMenu {
+        format_order(state::settings(cx).last_format).fold(NativeMenu::new(), |menu, format| {
+            menu.menu_with_check(
+                format_label(format),
+                format == self.format,
+                Box::new(Choose::Format(format)),
+            )
+        })
+    }
+
+    fn edit_services(&self, cx: &gpui::App) -> Vec<EditService> {
+        self.catalog
             .read(cx)
             .edit_services()
             .map(|(plugin, service)| EditService {
                 plugin: plugin.name.clone(),
                 service: service.title.clone(),
             })
-            .collect();
-        if services.is_empty() {
-            return None;
-        }
-        let (this, current) = (cx.weak_entity(), self.edit.clone());
-        let label = current
-            .as_ref()
-            .map_or("No Edit".to_owned(), |edit| edit.service.clone());
-        Some(
-            Button::new("edit")
-                .small()
-                .label(label)
-                .tooltip("Edit plugin")
-                .dropdown_caret(true)
-                .dropdown_menu(move |menu, _, _| {
-                    let choices = std::iter::once(None).chain(services.iter().cloned().map(Some));
-                    choices.fold(menu, |menu, choice| {
-                        let this = this.clone();
-                        let label = choice
-                            .as_ref()
-                            .map_or("None".to_owned(), |edit| edit.service.clone());
-                        menu.item(
-                            PopupMenuItem::new(label)
-                                .checked(choice == current)
-                                .on_click(move |_, _, cx| {
-                                    let _ = this.update(cx, |this, cx| {
-                                        this.edit = choice.clone();
-                                        this.update_estimate(cx);
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                    })
-                }),
-        )
+            .collect()
     }
 
-    fn share_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut groups = vec![vec![Share::SaveToDisk, Share::SaveAs, Share::Copy]];
-        let apps = self.apps.get(self.format.extension());
-        groups.push(match apps {
-            Some(apps) if !apps.is_empty() => apps
-                .iter()
-                .map(|app| Share::OpenWith(Some(app.clone())))
-                .collect(),
-            _ => vec![Share::OpenWith(None)],
-        });
-        groups.push(
-            self.catalog
-                .read(cx)
-                .share_services(self.format)
-                .map(|(plugin, service)| Share::Plugin {
-                    plugin: plugin.name.clone(),
-                    service: service.title.clone(),
-                })
-                .collect(),
-        );
-        let has_plugins = groups.last().is_some_and(|group| !group.is_empty());
-        let (this, current) = (cx.weak_entity(), self.share.clone());
-        Button::new("share")
-            .small()
-            .label(self.share.label())
-            .tooltip("Destination")
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu, _, _| {
-                for (index, group) in groups.iter().filter(|g| !g.is_empty()).enumerate() {
-                    if index > 0 {
-                        menu = menu.separator();
+    fn edit_menu(&self, cx: &gpui::App) -> NativeMenu {
+        self.edit_services(cx)
+            .into_iter()
+            .fold(NativeMenu::new(), |menu, edit| {
+                menu.menu_with_check(
+                    edit.service.clone(),
+                    self.edit.as_ref() == Some(&edit),
+                    Box::new(Choose::Edit(edit)),
+                )
+            })
+    }
+
+    /// Plugins, then the built-in destinations. The last used one comes first.
+    fn shares(&self, cx: &gpui::App) -> Vec<Share> {
+        let mut shares: Vec<Share> = self
+            .catalog
+            .read(cx)
+            .share_services(self.format)
+            .map(|(plugin, service)| Share::Plugin {
+                plugin: plugin.name.clone(),
+                service: service.title.clone(),
+            })
+            .collect();
+        shares.extend([
+            Share::Copy,
+            Share::SaveToDisk,
+            Share::SaveAs,
+            Share::OpenWith(None),
+        ]);
+        let last = state::settings(cx).share_history.get(&self.format);
+        let is_last = |share: &Share| {
+            // The two ways to save stay together.
+            let share = match share {
+                Share::SaveAs => &Share::SaveToDisk,
+                share => share,
+            };
+            let last = match last.and_then(|last| Share::from_id(last)) {
+                Some(Share::SaveAs) => Some(Share::SaveToDisk),
+                last => last,
+            };
+            last.as_ref() == Some(share)
+        };
+        shares.sort_by_key(|share| !is_last(share));
+        shares
+    }
+
+    fn share_menu(&self, cx: &gpui::App) -> NativeMenu {
+        let no_apps = Vec::new();
+        let apps = self.apps.get(self.format.extension()).unwrap_or(&no_apps);
+        let shares = self.shares(cx);
+        let has_plugins = shares
+            .iter()
+            .any(|share| matches!(share, Share::Plugin { .. }));
+        let mut menu = NativeMenu::new();
+        for share in shares {
+            if share == Share::OpenWith(None) && !apps.is_empty() {
+                let mut submenu = NativeMenu::new();
+                for (index, app) in apps.iter().enumerate() {
+                    if index == 1 && apps[0].is_default {
+                        submenu = submenu.separator();
                     }
-                    for share in group {
-                        let (this, share) = (this.clone(), share.clone());
-                        let label = match &share {
-                            Share::OpenWith(Some(app)) if app.is_default => {
-                                format!("{} (default)", app.name).into()
-                            }
-                            share => share.label(),
-                        };
-                        menu = menu.item(
-                            PopupMenuItem::new(label)
-                                .checked(share == current)
-                                .on_click(move |_, _, cx| {
-                                    let _ = this.update(cx, |this, cx| {
-                                        this.share = share.clone();
-                                        this.share_chosen = true;
-                                        cx.notify();
-                                    });
-                                }),
-                        );
-                    }
-                }
-                if !has_plugins {
-                    menu = menu.separator().item(
-                        PopupMenuItem::new("Get Plugins…")
-                            .on_click(|_, _, cx| crate::preferences::open_plugins(cx)),
+                    let label = if app.is_default {
+                        format!("{} (default)", app.name)
+                    } else {
+                        app.name.clone()
+                    };
+                    let share = Share::OpenWith(Some(app.clone()));
+                    submenu = submenu.menu_with_check(
+                        label,
+                        share == self.share,
+                        Box::new(Choose::Share(share)),
                     );
                 }
-                menu
+                menu = menu.submenu("Open With…", submenu);
+            } else {
+                menu = menu.menu_with_check(
+                    share.label(),
+                    share == self.share,
+                    Box::new(Choose::Share(share)),
+                );
+            }
+        }
+        if !has_plugins {
+            menu = menu
+                .separator()
+                .menu("Get Plugins…", Box::new(Choose::GetPlugins));
+        }
+        menu
+    }
+
+    /// A select whose menu is built when it opens.
+    fn select(
+        &self,
+        id: &'static str,
+        width: f32,
+        label: SharedString,
+        clear: Option<Clear>,
+        menu: fn(&Self, &gpui::App) -> NativeMenu,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let this = cx.weak_entity();
+        widgets::select(id, width, label, clear, move |position, window, cx| {
+            if let Ok(menu) = this.read_with(cx, menu) {
+                menu.show(position, window, cx);
+            }
+        })
+    }
+
+    fn field(&self, field: Field, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let (input, width, padding, name) = match field {
+            Field::Width => (&self.width_input, 48., 4., "Width"),
+            Field::Height => (&self.height_input, 48., 4., "Height"),
+            Field::Fps => (&self.fps_input, 32., 0., "FPS"),
+        };
+        let element = widgets::control(div().id(name))
+            .relative()
+            .w(px(width))
+            .map(|element| match field {
+                Field::Width => element.rounded_l(px(4.)),
+                Field::Height => element.rounded_r(px(4.)).ml(px(1.)).mr(px(8.)),
+                Field::Fps => element.rounded(px(4.)),
             })
+            .map(|element| {
+                if input.read(cx).focus_handle(cx).is_focused(window) {
+                    element.bg(widgets::white(0.2))
+                } else {
+                    element.hover(|style| style.bg(widgets::white(0.2)))
+                }
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(move |this, event, window, cx| {
+                this.step_field(field, event, window, cx);
+            }))
+            .child(
+                Input::new(input)
+                    .appearance(false)
+                    .aria_label(name)
+                    .h(px(24.))
+                    .px(px(padding))
+                    .py_0()
+                    .text_align(TextAlign::Center)
+                    .text_size(px(12.))
+                    .text_color(gpui::white()),
+            );
+        match self.shake {
+            Some((shaking, count)) if shaking == field => element
+                .with_animation(
+                    ("shake", count),
+                    Animation::new(Duration::from_millis(820)),
+                    move |element, time| element.left(px(shake_offset(field, time))),
+                )
+                .into_any_element(),
+            _ => element.into_any_element(),
+        }
+    }
+
+    fn slide_to(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        let (min, max) = self.fps_range();
+        let fps = slider_value(x - self.slider.left(), min, max);
+        self.set_fps(fps, window, cx);
+    }
+
+    fn fps_range(&self) -> (u32, u32) {
+        let max = max_fps(self.source_fps);
+        (super::dimensions::MIN_FPS.min(max), max)
+    }
+
+    fn close_fps_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The field commits its number when it loses the focus.
+        window.focus(&self.editor_focus, cx);
+        self.fps_popup = false;
+        cx.notify();
+    }
+
+    /// Follows the pointer outside of the slider too, until the button is released.
+    fn slide_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (view, sliding) = (cx.entity(), self.sliding);
+        let measured = view.clone();
+        canvas(
+            move |bounds, _, cx| measured.update(cx, |this, _| this.slider = bounds),
+            move |_, _, window, _| {
+                if !sliding {
+                    return;
+                }
+                let moved = view.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        moved.update(cx, |this, cx| {
+                            if event.pressed_button == Some(MouseButton::Left) {
+                                this.slide_to(event.position.x, window, cx);
+                            } else {
+                                this.sliding = false;
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        view.update(cx, |this, cx| {
+                            this.sliding = false;
+                            cx.notify();
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+
+    /// The slider in its bubble above the field.
+    fn fps_bubble(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        // Kap 3's `--slider-*` variables.
+        let (bubble, track, thumb, ring) = if cx.theme().is_dark() {
+            (
+                rgb(widgets::BACKGROUND).into(),
+                widgets::white(0.1),
+                rgb(widgets::STORM),
+                rgb(0xffffff),
+            )
+        } else {
+            (
+                widgets::white(0.85),
+                gpui::white(),
+                rgb(0xffffff),
+                rgb(0x007aff),
+            )
+        };
+        let (min, max) = self.fps_range();
+        let fraction = (self.fps - min) as f32 / (max - min).max(1) as f32;
+        let shadow = |y: f32, blur: f32| {
+            vec![BoxShadow::new(px(0.), px(y), widgets::black(0.4)).blur_radius(px(blur))]
+        };
+        div()
+            .id("fps-popup")
+            .absolute()
+            .bottom(px(40.))
+            // Wider than the field, which it is centered on. A range input has a margin of 2.
+            .left(px(16. - 106.))
+            .w(px(212.))
+            .h(px(48.))
+            .rounded(px(2.))
+            .bg(bubble)
+            .shadow(shadow(8., 16.))
+            .occlude()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(48.))
+                    .left(px(94.))
+                    .child(widgets::icon(icons::TOOLTIP, 24., bubble)),
+            )
+            .child(
+                div()
+                    .id("fps-slider")
+                    .absolute()
+                    .left(px(34.))
+                    .top(px(16.))
+                    .w(SLIDER_WIDTH)
+                    .h(THUMB)
+                    .child(self.slide_tracker(cx))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(6.))
+                            .w_full()
+                            .h(px(4.))
+                            .rounded(px(2.))
+                            .bg(track)
+                            .shadow(shadow(0., 1.)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left((SLIDER_WIDTH - THUMB) * fraction)
+                            .size(THUMB)
+                            .rounded_full()
+                            .bg(thumb)
+                            .shadow(shadow(1., 2.))
+                            .when(self.slider_focused, |thumb| {
+                                thumb.border_1().border_color(ring)
+                            }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            this.sliding = true;
+                            this.slider_focused = true;
+                            this.slide_to(event.position.x, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+    }
+
+    fn fps(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let field = self.field(Field::Fps, window, cx);
+        div()
+            .relative()
+            .w(px(32.))
+            .h(px(24.))
+            .flex_shrink_0()
+            .map(|element| {
+                if !self.fps_popup {
+                    return element.child(field);
+                }
+                // Clicks anywhere else only close the slider.
+                let overlay = div()
+                    .id("fps-overlay")
+                    .w(window.viewport_size().width)
+                    .h(window.viewport_size().height)
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.close_fps_popup(window, cx)),
+                    );
+                element
+                    .child(
+                        deferred(anchored().position(point(px(0.), px(0.))).child(overlay))
+                            .with_priority(1),
+                    )
+                    .child(
+                        deferred(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .child(div().occlude().child(field))
+                                .child(self.fps_bubble(cx)),
+                        )
+                        .with_priority(2),
+                    )
+            })
+    }
+
+    /// Adds an edit plugin, or chooses, configures and removes it.
+    fn edit_controls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(edit) = &self.edit else {
+            let first = self.edit_services(cx).into_iter().next();
+            return first
+                .map(|first| {
+                    widgets::button("add-edit")
+                        .px(px(8.))
+                        .mr(px(8.))
+                        .child("+")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_edit(Some(first.clone()), cx);
+                        }))
+                        .into_any_element()
+                })
+                .into_iter()
+                .collect();
+        };
+        let has_config = self
+            .catalog
+            .read(cx)
+            .edit_services()
+            .any(|(plugin, service)| {
+                plugin.name == edit.plugin
+                    && service.title == edit.service
+                    && !service.config.is_empty()
+            });
+        let mut controls = Vec::new();
+        if has_config {
+            controls.push(
+                widgets::button("configure-edit")
+                    .px(px(8.))
+                    .mr(px(8.))
+                    .child(widgets::icon(icons::GEAR, 12., gpui::white()))
+                    .on_click(|_, _, cx| crate::preferences::open_plugins(cx))
+                    .into_any_element(),
+            );
+        }
+        let this = cx.weak_entity();
+        let clear = Clear {
+            hover: if cx.theme().is_dark() {
+                0xdddddd
+            } else {
+                0x606060
+            },
+            on_click: Box::new(move |_, cx| {
+                let _ = this.update(cx, |this, cx| this.set_edit(None, cx));
+            }),
+        };
+        let label = edit.service.clone();
+        controls.push(
+            div()
+                .mr(px(8.))
+                .child(self.select("edit", 128., label.into(), Some(clear), Self::edit_menu, cx))
+                .into_any_element(),
+        );
+        controls
     }
 }
 
@@ -615,63 +1044,117 @@ fn remember_fps(format: Format, fps: u32, cx: &mut gpui::App) {
     });
 }
 
+/// What a click or drag at `x` in the slider means. The thumb's middle follows the pointer.
+fn slider_value(x: Pixels, min: u32, max: u32) -> u32 {
+    let fraction = ((x - THUMB / 2.) / (SLIDER_WIDTH - THUMB)).clamp(0., 1.);
+    min + (fraction * (max - min) as f32).round() as u32
+}
+
+/// Kap 3's `shake` animations. The sides of the size fields that touch stay in place.
+fn shake_offset(field: Field, time: f32) -> f32 {
+    let steps: [f32; 11] = match field {
+        Field::Width => [0., -1., 0., -4., 0., -4., 0., -4., 0., -1., 0.],
+        Field::Height => [0., 1., 0., 4., 0., 4., 0., 4., 0., 1., 0.],
+        Field::Fps => [0., -1., 2., -4., 4., -4., 4., -4., 2., -1., 0.],
+    };
+    let position = time.clamp(0., 1.) * 10.;
+    let index = (position as usize).min(9);
+    steps[index] + (steps[index + 1] - steps[index]) * (position - index as f32)
+}
+
+impl EventEmitter<OptionsEvent> for Options {}
+
 impl Render for Options {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = |text: &'static str| div().text_xs().child(text);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = |text: &'static str| div().mr(px(8.)).child(text);
         h_flex()
             .h(px(HEIGHT))
             .flex_shrink_0()
             .w_full()
-            .px_3()
-            .gap_3()
+            .px(px(16.))
             .justify_between()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .border_t_1()
-            .border_color(cx.theme().border)
+            .bg(rgb(widgets::BACKGROUND))
+            .text_size(px(12.))
+            .line_height(px(14.))
+            .text_color(gpui::white())
+            .when(widgets::draws_title_bar(), |bar| {
+                bar.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+            })
             .child(
                 h_flex()
-                    .gap_1p5()
                     .child(label("Size"))
-                    .child(
-                        div()
-                            .w(px(58.))
-                            .child(Input::new(&self.width_input).small().aria_label("Width")),
-                    )
-                    .child(
-                        div()
-                            .w(px(58.))
-                            .child(Input::new(&self.height_input).small().aria_label("Height")),
-                    )
-                    .child(self.size_menu(cx))
-                    .child(div().w_1())
+                    .child(self.field(Field::Width, window, cx))
+                    .child(self.field(Field::Height, window, cx))
+                    .child(div().mr(px(8.)).child(self.select(
+                        "percent",
+                        68.,
+                        format!("{}%", self.source.percent_of(self.size)).into(),
+                        None,
+                        |this, _| this.size_menu(),
+                        cx,
+                    )))
                     .child(label("FPS"))
-                    .child(
-                        div()
-                            .w(px(72.))
-                            .px_1()
-                            .child(Slider::new(&self.fps_slider).accessibility_label("FPS")),
-                    )
-                    .child(
-                        div()
-                            .w(px(44.))
-                            .child(Input::new(&self.fps_input).small().aria_label("FPS")),
-                    ),
+                    .child(self.fps(window, cx)),
             )
             .child(
                 h_flex()
-                    .gap_1p5()
-                    .children(self.edit_menu(cx))
-                    .child(self.format_menu(cx))
-                    .child(self.share_menu(cx))
+                    .children(self.edit_controls(cx))
+                    .child(div().mr(px(8.)).child(self.select(
+                        "format",
+                        112.,
+                        format_label(self.format).into(),
+                        None,
+                        Self::format_menu,
+                        cx,
+                    )))
+                    .child(div().mr(px(8.)).child(self.select(
+                        "share",
+                        128.,
+                        self.share.label(),
+                        None,
+                        Self::share_menu,
+                        cx,
+                    )))
                     .child(
-                        Button::new("convert")
-                            .small()
-                            .primary()
-                            .label("Convert")
-                            .disabled(self.asking)
-                            .on_click(cx.listener(|this, _, window, cx| this.convert(window, cx))),
+                        widgets::button("convert")
+                            .w(px(72.))
+                            .child("Convert")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.asking {
+                                    this.convert(window, cx);
+                                }
+                            })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_format_comes_first() {
+        let order: Vec<_> = format_order(Format::Gif).collect();
+        assert_eq!(order[..3], [Format::Gif, Format::Hevc, Format::Mp4]);
+        assert_eq!(order.len(), Format::ALL.len());
+    }
+
+    #[test]
+    fn slider_reaches_both_ends() {
+        assert_eq!(slider_value(px(-20.), 5, 30), 5);
+        assert_eq!(slider_value(px(8.), 5, 30), 5);
+        assert_eq!(slider_value(px(136.), 5, 30), 30);
+        assert_eq!(slider_value(px(500.), 5, 30), 30);
+        assert_eq!(slider_value(px(50.), 3, 3), 3);
+    }
+
+    #[test]
+    fn shaking_ends_where_it_began() {
+        for field in [Field::Width, Field::Height, Field::Fps] {
+            assert_eq!(shake_offset(field, 0.), 0.);
+            assert_eq!(shake_offset(field, 1.), 0.);
+        }
+        assert_eq!(shake_offset(Field::Width, 0.3), -4.);
     }
 }

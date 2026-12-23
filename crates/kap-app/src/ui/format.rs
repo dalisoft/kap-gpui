@@ -15,17 +15,6 @@ pub fn time(seconds: f64) -> String {
     }
 }
 
-/// `m:ss.cc`, for trimming where whole seconds are too coarse.
-pub fn precise_time(seconds: f64) -> String {
-    let seconds = if seconds.is_finite() {
-        seconds.max(0.)
-    } else {
-        0.
-    };
-    let centis = (seconds * 100.).round() as u64;
-    format!("{}.{:02}", time((centis / 100) as f64), centis % 100)
-}
-
 /// Decimal units with at most three significant digits, like `pretty-bytes`.
 pub fn bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
@@ -62,8 +51,6 @@ mod tests {
         assert_eq!(time(3725.), "1:02:05");
         assert_eq!(time(f64::NAN), "0:00");
         assert_eq!(time(-3.), "0:00");
-        assert_eq!(precise_time(1.239), "0:01.24");
-        assert_eq!(precise_time(59.999), "1:00.00");
     }
 
     #[test]

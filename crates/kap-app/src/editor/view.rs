@@ -1,37 +1,53 @@
 //! The editor window: video, play bar and options.
 
 use super::{
+    conversion::{self, Conversion, ConversionEvent},
     dimensions::Dimensions,
-    options::{Estimate, Options},
+    flags,
+    options::{Estimate, Options, OptionsEvent, has_sound},
     player::{Player, Preview},
+    resize::resize,
     timeline::Trim,
+    widgets::{self, TITLE_HEIGHT, black, icons, shadowed_icon, shadowed_text, white},
 };
 use crate::{
-    exports::save,
-    ui::{
-        format,
-        frame::Source,
-        platform,
-        window::{TITLE_HEIGHT, background},
-    },
+    dialog,
+    exports::{self, ExportId, save, view::copy_file},
+    ui::{format, frame::Source},
 };
 use gpui::{
-    Bounds, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, Render, SharedString, Window, canvas, div, hsla, img, linear_color_stop,
-    linear_gradient, prelude::*, px, relative, rgb,
+    Animation, AnimationExt, AnyElement, Bounds, BoxShadow, ClickEvent, Context, DispatchPhase,
+    Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, ScrollEvent, SharedString,
+    Size, Window, canvas, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative,
+    rgb,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Sizable, StyledExt, WindowExt,
-    button::{Button, ButtonCustomVariant, ButtonVariants},
-    h_flex,
-    menu::{DropdownMenu, PopupMenuItem},
-    notification::Notification,
+    ActiveTheme, Icon, IconName, Sizable, StyledExt, WindowExt, h_flex, native_menu::NativeMenu,
     v_flex,
 };
 use kap_core::VideoInfo;
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
+/// How long the title bar and the controls take to slide in or out.
+const REVEAL: f32 = 0.12;
+/// Fading to and from the conversion view.
+const FADE_OUT: Duration = Duration::from_millis(400);
+const FADE_IN: Duration = Duration::from_millis(1400);
+const CONTROLS_HEIGHT: f32 = 64.;
+/// `text-shadow: 1px 1px rgba(0, 0, 0, .1)`
+const TIME_SHADOW: &[(f32, f32, f32)] = &[(1., 1., 0.1)];
+/// `text-shadow: 0 1px 2px #000`, whose blur is made of several copies.
+const ESTIMATE_SHADOW: &[(f32, f32, f32)] = &[
+    (0., 1., 0.35),
+    (-1., 1., 0.2),
+    (1., 1., 0.2),
+    (0., 2., 0.25),
+    (0., 0., 0.25),
+];
 const HANDLE_REACH: Pixels = px(8.);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,7 +55,37 @@ enum Drag {
     Scrub { was_playing: bool },
     Start { was_playing: bool },
     End { was_playing: bool },
-    Volume,
+}
+
+/// Picked in the video's menu.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = kap_video, no_json)]
+enum Choose {
+    Snapshot,
+    SaveOriginal,
+    CopyOriginal,
+}
+
+/// How far the title bar and controls are in, from 0 to 1.
+#[derive(Clone, Copy)]
+struct Reveal {
+    shown: bool,
+    from: f32,
+    since: Instant,
+}
+
+impl Reveal {
+    fn at(&self, now: Instant) -> f32 {
+        let time = now.saturating_duration_since(self.since).as_secs_f32() / REVEAL;
+        let to = f32::from(u8::from(self.shown));
+        self.from + (to - self.from) * widgets::ease(time)
+    }
+}
+
+/// The window shows either the editor or an export's progress and fades between them.
+enum Showing {
+    Editor,
+    Conversion(Entity<Conversion>),
 }
 
 pub struct Editor {
@@ -50,11 +96,19 @@ pub struct Editor {
     pub options: Entity<Options>,
     focus: FocusHandle,
     bar: Bounds<Pixels>,
-    volume_bar: Bounds<Pixels>,
     drag: Option<Drag>,
     hover: Option<Pixels>,
     /// The pointer is over the video or something on top of it, which shows the controls.
     pub(super) mouse_over: bool,
+    reveal: Reveal,
+    video: Dimensions,
+    showing: Showing,
+    /// What comes after fading out.
+    next: Option<Showing>,
+    /// Counts the fades, so each one is a new animation.
+    fades: usize,
+    /// The editor's size while the smaller conversion view is shown.
+    editor_size: Option<Size<Pixels>>,
     /// Playback stopped only because the window lost focus.
     paused_by_blur: bool,
 }
@@ -94,12 +148,14 @@ impl Editor {
     ) -> Self {
         let player = cx.new(|cx| Player::new(source.clone(), &info, window, cx));
         let preview = cx.new(|cx| Preview::new(source, &info, window, cx));
+        let focus = cx.focus_handle();
         let options = cx.new(|cx| {
             Options::new(
                 file.clone(),
                 title.clone(),
                 &info,
                 player.clone(),
+                focus.clone(),
                 window,
                 cx,
             )
@@ -111,7 +167,18 @@ impl Editor {
             this.activation_changed(window.is_window_active(), cx)
         })
         .detach();
-        let focus = cx.focus_handle();
+        cx.subscribe_in(&options, window, |this, _, event, window, cx| {
+            let OptionsEvent::Converting(id) = event;
+            this.show_conversion(*id, window, cx);
+        })
+        .detach();
+        #[cfg(target_os = "macos")]
+        window.set_native_titlebar_visibility(false);
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| this.may_close(window, cx))
+                .unwrap_or(true)
+        });
         window.focus(&focus, cx);
         player.update(cx, |player, cx| player.request_still(window, cx));
         Self {
@@ -122,13 +189,115 @@ impl Editor {
             options,
             focus,
             bar: Bounds::default(),
-            volume_bar: Bounds::default(),
             drag: None,
             hover: None,
             mouse_over: false,
+            reveal: Reveal {
+                shown: false,
+                from: 0.,
+                since: Instant::now(),
+            },
+            video: Dimensions {
+                width: info.width,
+                height: info.height,
+            },
+            showing: Showing::Editor,
+            next: None,
+            fades: 0,
+            editor_size: None,
             // Starts playing as soon as the window becomes active.
             paused_by_blur: true,
         }
+    }
+
+    fn is_editing(&self) -> bool {
+        self.next.is_none() && matches!(self.showing, Showing::Editor)
+    }
+
+    /// Tells once that the export goes on without the window.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Showing::Conversion(conversion) = &self.showing else {
+            return true;
+        };
+        if !conversion.read(cx).in_progress() || flags::is_set(flags::BACKGROUND_CONVERSION, cx) {
+            return true;
+        }
+        flags::set(flags::BACKGROUND_CONVERSION, cx);
+        let answer = dialog::ask(
+            "Your export will continue in the background.",
+            "You can access it through the Export History window.",
+            &["OK"],
+            cx,
+        );
+        cx.spawn_in(window, async move |_, cx| {
+            answer.await;
+            let _ = cx.update(|window, _| window.remove_window());
+        })
+        .detach();
+        false
+    }
+
+    pub(super) fn show_conversion(
+        &mut self,
+        id: ExportId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(manager) = exports::manager(cx) else {
+            return;
+        };
+        self.paused_by_blur = false;
+        self.player.update(cx, |player, cx| player.pause(cx));
+        let source = self.player.read(cx).source.clone();
+        let video = self.video;
+        let conversion = cx.new(|cx| Conversion::new(id, manager, source, video, window, cx));
+        cx.subscribe_in(&conversion, window, |this, _, event, window, cx| {
+            let ConversionEvent::Back = event;
+            this.fade_to(Showing::Editor, window, cx);
+        })
+        .detach();
+        self.fade_to(Showing::Conversion(conversion), window, cx);
+    }
+
+    fn fade_to(&mut self, next: Showing, window: &mut Window, cx: &mut Context<Self>) {
+        if self.next.replace(next).is_some() {
+            return;
+        }
+        self.fades += 1;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(FADE_OUT).await;
+            let _ = this.update_in(cx, |this, window, cx| this.faded_out(window, cx));
+        })
+        .detach();
+    }
+
+    fn faded_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(next) = self.next.take() else {
+            return;
+        };
+        self.fades += 1;
+        self.showing = next;
+        match &self.showing {
+            Showing::Conversion(conversion) => {
+                window.focus(&conversion.focus_handle(cx), cx);
+                self.editor_size = Some(window.viewport_size());
+                let size = gpui::size(px(conversion::WIDTH), px(conversion::HEIGHT));
+                resize(size, false, window, cx);
+            }
+            Showing::Editor => {
+                window.focus(&self.focus, cx);
+                if let Some(size) = self.editor_size.take() {
+                    resize(size, true, window, cx);
+                }
+                if window.is_window_active() {
+                    self.player.update(cx, |player, cx| player.play(cx));
+                } else {
+                    self.paused_by_blur = true;
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn activation_changed(&mut self, active: bool, cx: &mut Context<Self>) {
@@ -148,8 +317,16 @@ impl Editor {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_editing() {
+            return;
+        }
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        if modifiers.secondary(cx) && !modifiers.shift && keystroke.key == "s" {
+            self.save_original(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         let typing = window.focused_input(cx).is_some();
         if modifiers.control || modifiers.alt || modifiers.platform {
             return;
@@ -213,15 +390,6 @@ impl Editor {
     }
 
     fn drag_to(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
-        if self.drag == Some(Drag::Volume) {
-            let bar = self.volume_bar;
-            if bar.size.width > px(0.) {
-                let volume = (x - bar.left()) / bar.size.width;
-                self.player
-                    .update(cx, |player, cx| player.set_volume(volume, cx));
-            }
-            return;
-        }
         let Some(time) = time_at(&self.player.read(cx).trim, self.bar, x) else {
             return;
         };
@@ -229,7 +397,7 @@ impl Editor {
             Some(Drag::Scrub { .. }) => player.seek(time, window, cx),
             Some(Drag::Start { .. }) => player.set_trim_start(time, window, cx),
             Some(Drag::End { .. }) => player.set_trim_end(time, window, cx),
-            Some(Drag::Volume) | None => {}
+            None => {}
         });
     }
 
@@ -268,36 +436,60 @@ impl Editor {
                 Ok(Err(error)) => Err(error.to_string()),
                 Ok(Ok(None)) | Err(_) => return,
             };
-            let _ = this.update_in(cx, |_, window, cx| {
-                window.push_notification(
-                    match result {
-                        Ok(()) => Notification::success("Original saved"),
-                        Err(error) => Notification::error(error),
-                    },
-                    cx,
-                );
-            });
+            if let Err(error) = result {
+                let _ = this.update(cx, |_, cx| {
+                    dialog::error("Could not save the original.", error, cx);
+                });
+            }
         })
         .detach();
     }
 
-    fn copy_original(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let time = self.player.read(cx).time();
+        let dir = crate::state::settings(cx).kaptures_dir.clone();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs());
+        // Named like a recording made now, but for the first word.
+        let name = kap_core::history::timestamped_name(now).replacen("Kapture", "Snapshot", 1);
+        let answer = cx.prompt_for_new_path(&dir, Some(&format!("{name}.jpg")));
         let file = self.file.clone();
-        background(
-            window,
-            cx,
-            move || platform::copy_file(&file),
-            |_, result, window, cx| {
-                window.push_notification(
-                    match result {
-                        Ok(()) => Notification::success("Original copied"),
-                        Err(error) => Notification::error(error.to_string()),
-                    },
-                    cx,
-                );
-            },
-        )
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match answer.await {
+                Ok(Ok(Some(path))) => {
+                    let target = save::with_extension(path, "jpg");
+                    cx.background_spawn(async move { snapshot(&file, time, &target) })
+                        .await
+                }
+                Ok(Err(error)) => Err(error.to_string()),
+                Ok(Ok(None)) | Err(_) => return,
+            };
+            if let Err(error) = result {
+                let _ = this.update(cx, |_, cx| {
+                    dialog::error("Could not save the snapshot.", error, cx);
+                });
+            }
+        })
         .detach();
+    }
+
+    fn choose(&mut self, choice: &Choose, window: &mut Window, cx: &mut Context<Self>) {
+        match choice {
+            Choose::Snapshot => self.save_snapshot(window, cx),
+            Choose::SaveOriginal => self.save_original(window, cx),
+            Choose::CopyOriginal => copy_file(self.file.clone(), window, cx),
+        }
+    }
+
+    fn open_menu(&self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        // Kap 3 has the original in its File menu, which only macOS has.
+        NativeMenu::new()
+            .menu("Snapshot", Box::new(Choose::Snapshot))
+            .separator()
+            .menu("Save Original…", Box::new(Choose::SaveOriginal))
+            .menu("Copy Original", Box::new(Choose::CopyOriginal))
+            .show(position, window, cx);
     }
 
     fn video(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -344,6 +536,13 @@ impl Editor {
                 window.focus(&this.focus, cx);
                 this.toggle(cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.open_menu(event.position, window, cx);
+                }),
+            )
     }
 
     /// Whether the pointer is over the video. Goes by position: the controls and their menu cover
@@ -411,40 +610,56 @@ impl Editor {
         .size_0()
     }
 
-    fn play_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `reveal` moves the bar from the video's bottom edge, over its full width, to its place among
+    /// the controls.
+    fn play_bar(&self, reveal: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let player = self.player.read(cx);
-        let (trim, time) = (player.trim, player.time());
+        let trim = player.trim;
         let (start, end) = (trim.fraction(trim.start), trim.fraction(trim.end));
-        let position = trim.fraction(trim.clamp(time));
+        let position = trim.fraction(trim.clamp(player.time()));
+        let shown = self.reveal.shown;
         let view = cx.entity();
-        let track = |from: f32, to: f32| {
+        let part = |from: f32, to: f32| {
             div()
                 .absolute()
-                .top(px(10.))
+                .top(px(6.))
                 .h(px(4.))
-                .rounded(px(2.))
                 .left(relative(from))
                 .w(relative((to - from).max(0.)))
         };
+        // GPUI's gradients have two colors, so Kap 3's three take two halves.
+        let gradient = |from: (u32, f32), to: (u32, f32)| {
+            linear_gradient(
+                90.,
+                linear_color_stop(rgb(from.0), from.1),
+                linear_color_stop(rgb(to.0), to.1),
+            )
+        };
+        let middle = start + (position - start) * 0.49;
         let handle = |at: f32| {
             div()
                 .absolute()
-                .top(px(3.))
+                .top_0()
                 .left(relative(at))
-                .ml(px(-3.))
-                .w(px(6.))
-                .h(px(18.))
+                // The handles stay within the bar.
+                .ml(px(-5. * at))
+                .w(px(5.))
+                .h(px(16.))
                 .rounded(px(2.))
                 .bg(gpui::white())
-                .shadow_sm()
-                .cursor(CursorStyle::ResizeLeftRight)
+                .shadow(vec![
+                    BoxShadow::new(px(0.), px(1.), black(0.1)).blur_radius(px(2.)),
+                ])
         };
         div()
             .id("play-bar")
             .debug_selector(|| "play-bar".into())
-            .relative()
-            .flex_1()
-            .h(px(24.))
+            .absolute()
+            .left(relative(0.2 * reveal))
+            .w(relative(1. - 0.4 * reveal))
+            // 4 of its 16 pixels are visible, the rest is for the handles.
+            .bottom(px(30. * reveal - 6.))
+            .h(px(16.))
             .child(
                 canvas(
                     move |bounds, _, cx| {
@@ -455,298 +670,283 @@ impl Editor {
                 .absolute()
                 .size_full(),
             )
-            .child(track(0., 1.).bg(white(0.2)))
-            .child(track(start, end).bg(white(0.4)))
-            .child(track(start, position).bg(linear_gradient(
-                90.,
-                linear_color_stop(rgb(0x9300ff), 0.),
-                linear_color_stop(rgb(0x05e6b5), 1.),
-            )))
-            .child(handle(start))
-            .child(handle(end))
-            .children(self.hover_preview(&trim, cx))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::bar_down))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                this.hover = Some(event.position.x);
-                if this.drag.is_none()
-                    && let Some(time) =
-                        time_at(&this.player.read(cx).trim, this.bar, event.position.x)
-                {
-                    this.preview
-                        .update(cx, |preview, cx| preview.request(time, window, cx));
-                }
-                cx.notify();
-            }))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !hovered {
-                    this.hover = None;
-                    cx.notify();
-                }
-            }))
+            .child(
+                part(0., 1.)
+                    .bg(white(0.2))
+                    .when(shown, |bar| bar.rounded(px(2.))),
+            )
+            .child(part(start, end).rounded(px(2.)).bg(white(0.4)))
+            .child(
+                part(start, middle)
+                    .rounded_l(px(2.))
+                    .bg(gradient((0x9300ff, 0.), (0x5272e2, 1.))),
+            )
+            .child(
+                part(middle, position)
+                    .rounded_r(px(2.))
+                    .bg(gradient((0x5272e2, 0.), (0x05e6b5, 0.49 / 0.51))),
+            )
+            .child(part(start, position).rounded(px(2.)).shadow(vec![
+                BoxShadow::new(px(0.), px(0.), white(0.1))
+                    .spread_radius(px(0.5))
+                    .inset(),
+            ]))
+            .when(shown, |bar| {
+                bar.child(handle(start))
+                    .child(handle(end))
+                    .children(self.hover_preview(&trim, cx))
+                    // Clicks here must not reach the video.
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::bar_down))
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                        this.hover = Some(event.position.x);
+                        if this.drag.is_none()
+                            && let Some(time) =
+                                time_at(&this.player.read(cx).trim, this.bar, event.position.x)
+                        {
+                            this.preview
+                                .update(cx, |preview, cx| preview.request(time, window, cx));
+                        }
+                        cx.notify();
+                    }))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !hovered {
+                            this.hover = None;
+                            cx.notify();
+                        }
+                    }))
+            })
     }
 
     /// Frame and time above the pointer. While dragging the video itself shows the frame, so only
     /// the time is needed.
     fn hover_preview(&self, trim: &Trim, cx: &gpui::App) -> Option<impl IntoElement + use<>> {
-        let dragging = self.drag.is_some_and(|drag| drag != Drag::Volume);
-        let x = if dragging {
-            self.bar.left() + self.bar.size.width * trim.fraction(self.player.read(cx).time())
+        const WIDTH: f32 = 132.;
+        const HEIGHT: f32 = 88.;
+        let dragging = self.drag.is_some();
+        let time = if dragging {
+            self.player.read(cx).time()
         } else {
-            self.hover?
+            time_at(trim, self.bar, self.hover?)?
         };
-        let time = time_at(trim, self.bar, x)?;
-        let label = if trim.contains(time) {
+        let label = if dragging {
+            format!("{} ({})", format::time(time), format::time(trim.length()))
+        } else if trim.contains(time) {
             format!(
                 "{} ({})",
-                format::precise_time(time - trim.start),
+                format::time(time - trim.start),
                 format::time(trim.length())
             )
         } else {
-            format::precise_time(time)
+            format::time(time)
         };
-        let preview = self.preview.read(cx);
-        let Dimensions { width, height } = preview.size;
-        let (width, height) = (px(width as f32 / 2.), px(height as f32 / 2.));
-        let box_width = width.max(px(110.));
-        let left = (x - self.bar.left() - box_width / 2.)
-            .min(self.bar.size.width - box_width)
-            .max(px(0.));
+        let image = (!dragging).then(|| self.preview.read(cx).image()).flatten();
         Some(
-            v_flex()
+            div()
                 .absolute()
-                .bottom(px(30.))
-                .left(left)
-                .w(box_width)
-                .items_center()
-                .gap_1()
-                .children((!dragging).then(|| preview.image()).flatten().map(|image| {
+                .left(relative(trim.fraction(time)))
+                .ml(px(-WIDTH / 2.))
+                // 20 above the bar, which has 6 around it here.
+                .bottom(px(26.))
+                .w(px(WIDTH))
+                .h(px(HEIGHT))
+                .children(image.map(|image| {
                     img(image)
-                        .w(width)
-                        .h(height)
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(white(0.3))
+                        .absolute()
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
                 }))
                 .child(
-                    div()
-                        .px_2()
-                        .rounded(px(4.))
-                        .bg(black(0.7))
-                        .text_xs()
-                        .text_color(gpui::white())
-                        .child(label),
-                ),
-        )
-    }
-
-    fn volume(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let player = self.player.read(cx);
-        if !player.has_audio() {
-            return None;
-        }
-        let level = if player.is_muted() {
-            0.
-        } else {
-            player.volume()
-        };
-        let muted = player.is_muted();
-        // The default icon bundle has no speaker.
-        let icon: &[u8] = if muted {
-            include_bytes!("../../assets/volume-x.svg")
-        } else {
-            include_bytes!("../../assets/volume-2.svg")
-        };
-        let view = cx.entity();
-        Some(
-            h_flex()
-                .gap_1()
-                .child(
-                    overlay_button("mute", cx)
-                        .icon(Icon::empty().data(icon))
-                        .tooltip(if muted { "Unmute" } else { "Mute" })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.player.update(cx, |player, cx| {
-                                if muted && player.volume() == 0. {
-                                    player.set_volume(1., cx);
-                                } else {
-                                    player.set_muted(!muted, cx);
-                                }
-                            });
-                        })),
-                )
-                .child(
-                    div()
-                        .id("volume")
-                        .relative()
-                        .w(px(52.))
-                        .h(px(24.))
+                    h_flex()
+                        .absolute()
+                        .bottom(px(8.))
+                        .w_full()
+                        .justify_center()
                         .child(
-                            canvas(
-                                move |bounds, _, cx| {
-                                    view.update(cx, |this, _| this.volume_bar = bounds);
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .size_full(),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(10.))
-                                .w_full()
-                                .h(px(4.))
-                                .rounded(px(2.))
-                                .bg(white(0.3))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .rounded(px(2.))
-                                        .w(relative(level))
-                                        .bg(gpui::white()),
-                                ),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                this.drag = Some(Drag::Volume);
-                                this.drag_to(event.position.x, window, cx);
-                                cx.stop_propagation();
-                            }),
+                            h_flex()
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(4.))
+                                .bg(black(0.4))
+                                .text_size(px(12.))
+                                .whitespace_nowrap()
+                                .text_color(gpui::white())
+                                .child(label),
                         ),
                 ),
         )
     }
 
-    fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Turns the sound on and off. Scrolling over it changes the volume, which Kap 3 can't.
+    fn mute_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let player = self.player.read(cx);
+        let can_unmute = has_sound(self.options.read(cx).format) && player.has_audio();
+        let muted = player.is_muted();
+        let (data, color) = if muted {
+            (icons::VOLUME_OFF, white(if can_unmute { 1. } else { 0.4 }))
+        } else {
+            (icons::VOLUME_HIGH, gpui::white())
+        };
+        div()
+            .id("mute")
+            .ml(px(16.))
+            .flex_shrink_0()
+            .child(shadowed_icon(data, 24., color))
+            .when(can_unmute, |button| {
+                button
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.player.update(cx, |player, cx| {
+                            if muted && player.volume() == 0. {
+                                player.set_volume(1., cx);
+                            } else {
+                                player.set_muted(!muted, cx);
+                            }
+                        });
+                    }))
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                        let lines = event.delta.pixel_delta(px(20.)).y / px(20.);
+                        this.player.update(cx, |player, cx| {
+                            player.set_volume(player.volume() + lines * 0.05, cx);
+                        });
+                        cx.stop_propagation();
+                    }))
+            })
+    }
+
+    fn controls(&self, reveal: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let player = self.player.read(cx);
         let playing = player.is_playing();
-        let trim = player.trim;
-        let current = format::time(trim.clamp(player.time()) - trim.start);
-        let total = format::time(trim.length());
+        let time = |seconds| {
+            shadowed_text(format::time(seconds).into(), TIME_SHADOW)
+                .w(px(46.))
+                .flex_shrink_0()
+        };
+        let current = time(player.time());
+        let total = time(player.trim.duration);
         let estimate = match self.options.read(cx).estimate {
             Estimate::Hidden => None,
-            Estimate::Running => Some("Estimating GIF size…".to_owned()),
+            Estimate::Running => Some("Estimating GIF size...".to_owned()),
             Estimate::Ready(bytes) => Some(format!("GIF ~{}", format::bytes(bytes))),
             Estimate::Failed => Some("GIF size unavailable".to_owned()),
         };
-        let this = cx.weak_entity();
-        v_flex()
+        let side = || h_flex().w(relative(0.2)).h_full().px(px(16.));
+        h_flex()
             .id("controls")
             .absolute()
-            .bottom_0()
             .left_0()
-            .right_0()
-            .px_3()
-            .pb_2()
-            .pt_8()
+            .w_full()
+            .h(px(CONTROLS_HEIGHT))
+            .bottom(px(CONTROLS_HEIGHT * (reveal - 1.)))
+            .py(px(16.))
+            .justify_between()
             .bg(linear_gradient(
                 180.,
                 linear_color_stop(black(0.), 0.),
-                linear_color_stop(black(0.65), 1.),
+                linear_color_stop(black(0.4), 1.),
             ))
-            .text_xs()
+            .text_size(px(12.))
+            .line_height(px(14.))
             .text_color(gpui::white())
             // Clicks between the controls must not reach the video.
             .occlude()
-            .children(estimate.map(|text| div().w_full().flex().justify_end().pb_1().child(text)))
             .child(
-                h_flex()
-                    .gap_3()
+                side()
                     .child(
-                        overlay_button("play", cx)
-                            .icon(if playing {
-                                IconName::Pause
-                            } else {
-                                IconName::Play
-                            })
-                            .tooltip(if playing { "Pause" } else { "Play" })
+                        div()
+                            .id("play")
+                            .mr(px(16.))
+                            .child(shadowed_icon(
+                                if playing { icons::PAUSE } else { icons::PLAY },
+                                26.,
+                                gpui::white(),
+                            ))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 window.focus(&this.focus, cx);
                                 this.toggle(cx);
                             })),
                     )
-                    .child(div().min_w(px(34.)).child(current))
-                    .child(self.play_bar(cx))
-                    .child(div().min_w(px(34.)).child(total))
-                    .children(self.volume(cx))
-                    .child(
-                        overlay_button("more", cx)
-                            .icon(IconName::Ellipsis)
-                            .tooltip("More")
-                            .dropdown_menu_with_anchor(
-                                gpui::Anchor::BottomRight,
-                                move |menu, _, _| {
-                                    let (save, copy) = (this.clone(), this.clone());
-                                    menu.item(PopupMenuItem::new("Save Original…").on_click(
-                                        move |_, window, cx| {
-                                            let _ = save.update(cx, |this, cx| {
-                                                this.save_original(window, cx)
-                                            });
-                                        },
-                                    ))
-                                    .item(
-                                        PopupMenuItem::new("Copy Original").on_click(
-                                            move |_, window, cx| {
-                                                let _ = copy.update(cx, |this, cx| {
-                                                    this.copy_original(window, cx)
-                                                });
-                                            },
-                                        ),
-                                    )
-                                },
-                            ),
-                    ),
+                    .child(current),
+            )
+            .child(
+                side()
+                    .relative()
+                    .justify_end()
+                    .children(estimate.map(|text| {
+                        h_flex()
+                            .absolute()
+                            .right(px(16.))
+                            .bottom(px(32.))
+                            .justify_end()
+                            .whitespace_nowrap()
+                            .child(shadowed_text(text.into(), ESTIMATE_SHADOW))
+                    }))
+                    .child(total)
+                    .child(self.mute_button(cx)),
             )
     }
-}
 
-fn white(opacity: f32) -> Hsla {
-    hsla(0., 0., 1., opacity)
-}
+    fn title_bar(&self, reveal: f32) -> impl IntoElement + use<> {
+        h_flex()
+            .id("title-bar")
+            .absolute()
+            .left_0()
+            .w_full()
+            .h(TITLE_HEIGHT)
+            .top(TITLE_HEIGHT * (reveal - 1.))
+            .bg(black(0.2))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+            .on_click(|event: &ClickEvent, window, _| {
+                if event.click_count() == 2 {
+                    window.zoom_window();
+                }
+            })
+            .child(
+                h_flex()
+                    .absolute()
+                    .size_full()
+                    .justify_center()
+                    .text_size(px(14.))
+                    .text_color(gpui::white())
+                    .child(self.title.clone()),
+            )
+            .child(widgets::traffic_lights(true, |_, window, cx| {
+                request_close(window, cx)
+            }))
+    }
 
-fn black(opacity: f32) -> Hsla {
-    hsla(0., 0., 0., opacity)
-}
+    /// Slides the title bar and the controls in or out.
+    fn update_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> f32 {
+        let now = Instant::now();
+        // The slider's bubble lies on the video but belongs to the options.
+        let over_video = self.mouse_over && !self.options.read(cx).fps_popup_is_open();
+        let shown = over_video || self.drag.is_some();
+        if shown != self.reveal.shown {
+            self.reveal = Reveal {
+                from: self.reveal.at(now),
+                shown,
+                since: now,
+            };
+            if !shown {
+                self.hover = None;
+            }
+        }
+        let reveal = self.reveal.at(now);
+        if reveal != f32::from(u8::from(shown)) {
+            window.request_animation_frame();
+        }
+        reveal
+    }
 
-/// White on the video in both themes.
-fn overlay_button(id: &'static str, cx: &gpui::App) -> Button {
-    Button::new(id).small().custom(
-        ButtonCustomVariant::new(cx)
-            .color(white(0.))
-            .foreground(white(1.))
-            .hover_foreground(white(1.))
-            .hover(white(0.2))
-            .active(white(0.3)),
-    )
-}
-
-impl Render for Editor {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.player.read(cx).is_playing() {
             self.player
                 .update(cx, |player, cx| player.tick(Instant::now(), window, cx));
             window.request_animation_frame();
         }
-        let show_controls =
-            self.mouse_over || self.drag.is_some() || !self.player.read(cx).is_playing();
+        let reveal = self.update_reveal(window, cx);
         v_flex()
             .size_full()
-            .track_focus(&self.focus)
-            .key_context("Editor")
-            .on_key_down(cx.listener(Self::key_down))
-            .bg(cx.theme().background)
-            .when(cfg!(target_os = "macos"), |root| {
-                root.child(
-                    h_flex()
-                        .h(TITLE_HEIGHT)
-                        .flex_shrink_0()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(cx.theme().foreground)
-                        .child(self.title.clone()),
-                )
-            })
             .child(
                 div()
                     .id("stage")
@@ -756,11 +956,87 @@ impl Render for Editor {
                     .overflow_hidden()
                     .bg(gpui::black())
                     .child(self.video(window, cx))
-                    .when(show_controls, |stage| stage.child(self.controls(cx)))
+                    .when(reveal > 0., |stage| stage.child(self.controls(reveal, cx)))
+                    .child(self.play_bar(reveal, cx))
+                    .when(reveal > 0. && widgets::draws_title_bar(), |stage| {
+                        stage.child(self.title_bar(reveal))
+                    })
                     .child(self.pointer_tracker(cx))
                     .child(self.drag_tracker(cx)),
             )
             .child(self.options.clone())
+            .into_any_element()
+    }
+}
+
+/// Closes a window with the same questions as its system button.
+pub fn request_close(window: &mut Window, cx: &mut gpui::App) {
+    let editor = window
+        .root::<gpui_component::Root>()
+        .flatten()
+        .and_then(|root| root.read(cx).view().clone().downcast::<Editor>().ok());
+    if editor.is_none_or(|editor| editor.update(cx, |editor, cx| editor.may_close(window, cx))) {
+        window.remove_window();
+    }
+}
+
+/// One frame of the video as a JPEG.
+fn snapshot(video: &std::path::Path, time: f64, target: &std::path::Path) -> Result<(), String> {
+    use kap_core::ffmpeg::{command, ffmpeg_path};
+    let output = command(ffmpeg_path().map_err(|error| error.to_string())?)
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"])
+        .args(["-ss", &format!("{time:.6}"), "-i"])
+        .arg(video)
+        .args(["-frames:v", "1"])
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() && target.is_file() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match &self.showing {
+            Showing::Editor => self.editor(window, cx),
+            Showing::Conversion(conversion) => conversion.clone().into_any_element(),
+        };
+        let (fades, leaving) = (self.fades, self.next.is_some());
+        let content = div().size_full().child(content);
+        let content = if fades == 0 {
+            content.into_any_element()
+        } else {
+            let animation = if leaving {
+                Animation::new(FADE_OUT).with_easing(|time| 1. - widgets::ease(time))
+            } else {
+                Animation::new(FADE_IN).with_easing(gpui::ease_out_quint())
+            };
+            content
+                .with_animation(("fade", fades), animation, |content, opacity| {
+                    content.opacity(opacity)
+                })
+                .into_any_element()
+        };
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .key_context("Editor")
+            .on_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(Self::choose))
+            .on_action(cx.listener(|this, choice, window, cx| {
+                this.options
+                    .update(cx, |options, cx| options.choose(choice, window, cx));
+            }))
+            .bg(rgb(widgets::BACKGROUND))
+            .child(content)
+            // Nothing can be clicked twice while it fades out.
+            .when(leaving, |root| {
+                root.child(div().id("fading").absolute().inset_0().occlude())
+            })
     }
 }
 
