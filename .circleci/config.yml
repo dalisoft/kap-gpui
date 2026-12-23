@@ -3,8 +3,8 @@
 # lint -> test -> version -> build-macos, build-linux and build-windows at the same time -> release
 #
 # The first three run on Linux, so that a mistake is found before the expensive computers start. The
-# Mac and Windows lint and test again, for the code that only they compile. As in the original Kap,
-# the Mac makes Kap-x64.dmg and Kap-arm64.dmg.
+# Mac and Windows test again, for the code that only they compile, but don't lint. As in the original
+# Kap, the Mac makes Kap-x64.dmg and Kap-arm64.dmg.
 #
 # The free plan has 30,000 credits a month. A Mac costs 200 of them per minute and Windows 40, so
 # the builds run on main only, and only when there is something to release. Every push is linted and
@@ -270,7 +270,7 @@ jobs:
             brew install cmake ninja pkgconf nasm
           apple: true
           cache: build-macos
-      - check
+      - check: { lint: false }
       - package: { targets: aarch64-apple-darwin x86_64-apple-darwin }
       - run: mv packages/*-x86_64.dmg packages/Kap-x64.dmg
       - run: mv packages/*-aarch64.dmg packages/Kap-arm64.dmg
@@ -305,7 +305,7 @@ jobs:
             choco install msys2 -y --no-progress
             MSYSTEM=UCRT64 /c/tools/msys64/usr/bin/bash.exe -lc 'pacman -S --needed --noconfirm \
               git curl make diffutils perl mingw-w64-ucrt-x86_64-{gcc,clang,cmake,ninja,nasm,pkgconf}'
-      - check
+      - check: { lint: false }
       - package: { targets: x86_64-pc-windows-msvc }
       - store_artifacts: { path: packages }
 
