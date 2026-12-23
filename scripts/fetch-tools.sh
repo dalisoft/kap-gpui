@@ -3,6 +3,7 @@
 # Linux and Windows get the shared-library builds, so ffmpeg and ffprobe share one copy of the codecs.
 # The builds include x265 plus the VideoToolbox, NVENC/NVDEC, Quick Sync, AMF and VA-API backends
 # their OS supports. Bump the version, URL and hash together.
+# Downloads are kept in KAP_CACHE_DIR (by default the user's cache folder) under their SHA-256.
 set -euo pipefail
 
 dir=${1:?Usage: fetch-tools.sh <dir> [macos|linux|windows] [x86_64|aarch64]}
@@ -20,7 +21,11 @@ sha256() {
   if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
 }
 
+cache=${KAP_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/kap-tools}
+
 download() { # url sha256 file
+  # A cached copy is checked like a fresh download; a damaged one is downloaded again.
+  if [ -f "$cache/$2" ] && cp "$cache/$2" "$3" && [ "$(sha256 "$3")" = "$2" ]; then return; fi
   curl --fail --silent --show-error --location --retry 3 --output "$3" "$1"
   local actual
   actual=$(sha256 "$3")
@@ -28,6 +33,8 @@ download() { # url sha256 file
     echo "Checksum mismatch for $1: expected $2, got $actual" >&2
     exit 1
   fi
+  # Renamed into place, so another run never reads half a file. Failing to cache is not an error.
+  mkdir -p "$cache" && cp "$3" "$cache/$2.$$" && mv -f "$cache/$2.$$" "$cache/$2" || rm -f "$cache/$2.$$"
 }
 
 static=https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1
