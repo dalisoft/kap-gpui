@@ -1,29 +1,115 @@
+//! Kap lives in the tray: it keeps running without windows until it is quit from a menu.
+//!
+//! Environment variables for development:
+//! - `KAP_DATA_DIR`: folder for settings and history, which also separates instances.
+//! - `KAP_OPEN=cropper|preferences|exports|nothing`: what to show at launch.
+//! - `KAP_FAKE_CAPTURE=1`: record empty files instead of the screen. Debug builds only.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod accelerator;
+mod app_menu;
+mod assets;
+mod capture_backend;
+mod commands;
 mod cropper;
+mod dialog;
 mod editor;
 mod exports;
 mod host;
 mod hotkeys;
+mod instance;
+mod links;
+mod login;
+mod native;
 mod preferences;
 mod recorder;
+mod recovery;
 mod state;
 mod tray;
+
+use gpui::{App, QuitMode};
+use gpui_component::Theme;
+use instance::Instance;
 
 fn main() {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("warn,kap=info"));
 
-    gpui_platform::application().run(|cx| {
-        gpui_component::init(cx);
-        state::init(cx);
-        exports::init(cx);
-        recorder::init(cx);
-        tray::init(cx);
-        hotkeys::init(cx);
-        for path in std::env::args_os().skip(1).map(std::path::PathBuf::from) {
-            if path.is_file() {
-                editor::open(path, None, cx);
-            }
+    let arguments = links::launch_arguments();
+    let (requests, sender, lock) = match instance::acquire(&kap_core::paths::data_dir(), &arguments)
+    {
+        Ok(Instance::First {
+            requests,
+            sender,
+            lock,
+        }) => (requests, sender, lock),
+        Ok(Instance::Forwarded) => return,
+        Err(error) => {
+            eprintln!("Kap could not start or reach the Kap that is already running: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let app = gpui_platform::application()
+        .with_assets(assets::Assets)
+        .with_quit_mode(QuitMode::Explicit);
+    // An accessory app: no Dock icon, not even for a moment.
+    #[cfg(target_os = "macos")]
+    let app = app.with_windowing(gpui::WindowingRequest::Headless);
+    app.on_open_urls(move |urls| {
+        let _ = sender.try_send(urls);
+    });
+    app.on_reopen(|cx| {
+        if cx.windows().is_empty() {
+            cropper::open(cx);
         }
     });
+    app.run(move |cx| {
+        // Held until the process ends.
+        let _lock = Box::leak(Box::new(lock));
+        start(arguments, cx);
+        cx.spawn(async move |cx| {
+            while let Ok(request) = requests.recv().await {
+                cx.update(|cx| links::open(&request, cx));
+            }
+        })
+        .detach();
+    });
+}
+
+fn start(arguments: Vec<String>, cx: &mut App) {
+    cx.set_app_identity("com.wulkano.kap.native", "Kap");
+    gpui_component::init(cx);
+    Theme::sync_system_appearance(None, cx);
+    state::init(cx);
+    exports::init(cx);
+    recorder::init(cx);
+    commands::init(cx);
+    app_menu::init(cx);
+    tray::init(cx);
+    hotkeys::init(cx);
+    // Development builds must not take links away from an installed Kap.
+    if !cfg!(debug_assertions) {
+        let registered = cx.register_url_scheme("kap");
+        cx.spawn(async move |_| {
+            if let Err(error) = registered.await {
+                log::warn!("Links to plugins won't open Kap: {error}");
+            }
+        })
+        .detach();
+    }
+
+    let recovered = recovery::check(cx);
+    match std::env::var("KAP_OPEN").as_deref() {
+        Ok("cropper") => cropper::open(cx),
+        Ok("preferences") => preferences::open(cx),
+        Ok("exports") => exports::open(cx),
+        Ok(_) => {}
+        Err(_) if !arguments.is_empty() => links::open(&arguments, cx),
+        Err(_) if !recovered && !launched_hidden() => cropper::open(cx),
+        Err(_) => {}
+    }
+}
+
+fn launched_hidden() -> bool {
+    std::env::args_os().any(|argument| argument == login::HIDDEN_FLAG)
 }

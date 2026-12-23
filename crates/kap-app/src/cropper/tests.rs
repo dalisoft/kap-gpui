@@ -1,0 +1,110 @@
+use super::*;
+use crate::{
+    capture_backend::fake::Fake,
+    state::{self, AppState},
+};
+use gpui::{Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px};
+use std::sync::{Arc, atomic::Ordering};
+
+fn setup(cx: &mut TestAppContext) -> Arc<Fake> {
+    let backend = Arc::new(Fake::default());
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        state::init_for_test(cx);
+        recorder::init_with(backend.clone(), cx);
+    });
+    backend
+}
+
+/// Opens the cropper and returns the overlay of the only display.
+fn show(cx: &mut TestAppContext) -> (Entity<Overlay>, VisualTestContext) {
+    cx.update(open);
+    cx.run_until_parked();
+    let overlay = cx.update(|cx| current(cx).unwrap().overlays[0].clone());
+    (
+        overlay.view,
+        VisualTestContext::from_window(overlay.window, cx),
+    )
+}
+
+fn at(x: f32, y: f32) -> Point<Pixels> {
+    point(px(x), px(y))
+}
+
+fn drag(from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) {
+    let none = Modifiers::none();
+    cx.simulate_mouse_move(from, None, none);
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(to, MouseButton::Left, none);
+    cx.simulate_mouse_up(to, MouseButton::Left, none);
+}
+
+fn selected(view: &Entity<Overlay>, cx: &mut VisualTestContext) -> Option<(f64, f64, f64, f64)> {
+    view.read_with(cx, |view, _| {
+        let rect = view.selection.rect?;
+        Some((rect.x, rect.y, rect.width, rect.height))
+    })
+}
+
+#[gpui::test]
+fn toggles_and_closes_with_escape(cx: &mut TestAppContext) {
+    setup(cx);
+    cx.update(toggle);
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    cx.update(toggle);
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 0);
+
+    let (_, mut window) = show(cx);
+    window.simulate_keystrokes("escape");
+    assert!(!cx.update(|cx| is_open(cx)));
+    assert_eq!(cx.windows().len(), 0);
+}
+
+#[gpui::test]
+fn records_the_dragged_area_and_remembers_it(cx: &mut TestAppContext) {
+    let fake = setup(cx);
+    let (view, mut window) = show(cx);
+    window.simulate_keystrokes("enter");
+    assert_eq!(cx.update(|cx| recorder::phase(cx)), Phase::Idle, "no area");
+
+    drag(at(100., 120.), at(500., 420.), &mut window);
+    assert_eq!(selected(&view, &mut window), Some((100., 120., 400., 300.)));
+    window.simulate_keystrokes("right shift-down");
+    assert_eq!(selected(&view, &mut window), Some((101., 130., 400., 300.)));
+
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    assert_eq!(cx.update(|cx| recorder::phase(cx)), Phase::Recording);
+    cx.update(recorder::stop);
+    cx.run_until_parked();
+    assert_eq!(fake.stopped.load(Ordering::SeqCst), 1);
+    assert!(!cx.update(|cx| is_open(cx)));
+
+    let (view, mut window) = show(cx);
+    assert_eq!(selected(&view, &mut window), Some((101., 130., 400., 300.)));
+}
+
+#[gpui::test]
+fn clicking_outside_closes_but_the_bar_does_not(cx: &mut TestAppContext) {
+    setup(cx);
+    let (view, mut window) = show(cx);
+    drag(at(100., 100.), at(400., 300.), &mut window);
+    let bar = view.read_with(&window, |view, _| view.bar);
+    // The space between the bar's edge and its first button.
+    let edge = at(bar.x as f32 + 4., bar.y as f32 + 4.);
+    drag(edge, edge + at(-60., -80.), &mut window);
+    let moved = view.read_with(&window, |view, _| view.bar);
+    assert_eq!((moved.x, moved.y), (bar.x - 60., bar.y - 80.));
+    assert_eq!(selected(&view, &mut window), Some((100., 100., 300., 200.)));
+
+    window.simulate_click(at(800., 500.), Modifiers::none());
+    window.run_until_parked();
+    assert!(!cx.update(|cx| is_open(cx)));
+    // Settings outlive the overlay.
+    cx.update(|cx| {
+        let extra = &AppState::global(cx).settings.read(cx).get().extra;
+        assert!(extra.contains_key("cropper"));
+    });
+}
