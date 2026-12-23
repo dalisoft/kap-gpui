@@ -1,0 +1,238 @@
+# Lints, tests and packages Kap, and releases it from main.
+#
+# The free plan has 30,000 credits a month. A Mac costs 200 of them per minute and Windows 40, so
+# these run on main only, and only when there is something to release. Linux checks every push.
+# For changes that need no build at all, put [skip ci] in the commit message.
+#
+# Releases need a context named kap-release with a GITHUB_TOKEN that may write the contents of
+# this repository.
+version: 2.1
+
+x-env: &env
+  # dalisoft/release-me, pinned because it gets write access to the repository.
+  RELEASE_ME: bc92f9b71f68f0cf2d81f0807247f471a39d113c
+  # Remove --pre-release when the app is ready for everyone.
+  RELEASE_OPTIONS: --pre-release
+
+commands:
+  fetch-release-me:
+    steps:
+      - run:
+          name: Fetch release-me
+          command: |
+            git init -q .release-me
+            git -C .release-me fetch -q --depth 1 https://github.com/dalisoft/release-me "$RELEASE_ME"
+            git -C .release-me checkout -q FETCH_HEAD
+  halt-without-release:
+    steps:
+      - attach_workspace: { at: . }
+      - run:
+          name: Stop unless there is something to release
+          command: if [ ! -s next-version ]; then circleci-agent step halt; fi
+  set-up:
+    description: Installs Rust, sets the version and gets ffmpeg and gifsicle
+    parameters:
+      exe: { type: string, default: "" }
+      # Runs the build of ffmpeg, which on Windows needs the shell of MSYS2.
+      shell: { type: string, default: bash }
+      packages: { type: string }
+      arches: { type: string, default: x86_64 }
+    steps:
+      - run:
+          name: Install Rust
+          command: |
+            if ! command -v rustup >/dev/null; then
+              if [ -n "<< parameters.exe >>" ]; then
+                curl -fsSL https://win.rustup.rs/x86_64 -o rustup-init.exe
+                ./rustup-init.exe -y --profile minimal --default-toolchain none
+                rm rustup-init.exe
+              else
+                curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+              fi
+            fi
+            echo 'export PATH="$HOME/.cargo/bin:$PATH"' >>"$BASH_ENV"
+            export PATH="$HOME/.cargo/bin:$PATH"
+            rustup toolchain install
+      - run:
+          name: Set the release version
+          command: if [ -s next-version ]; then scripts/set-version.sh "$(cat next-version)"; fi
+      - restore_cache:
+          keys: ['tools-v1-{{ arch }}-{{ checksum "scripts/build-ffmpeg.sh" }}-{{ checksum "scripts/fetch-tools.sh" }}']
+      - run:
+          name: Install what the build of ffmpeg needs
+          no_output_timeout: 20m
+          command: |
+            if [ -d target/kap-tools ]; then echo "ffmpeg is in the cache"; exit; fi
+            << parameters.packages >>
+      - run:
+          name: Get ffmpeg and gifsicle
+          no_output_timeout: 40m
+          command: |
+            export KAP_CACHE_DIR="$PWD/target/kap-tools"
+            # The first one is that of this computer, for the tests.
+            for arch in << parameters.arches >>; do
+              << parameters.shell >> scripts/fetch-tools.sh target/tools/$arch "" $arch
+            done
+            set -- << parameters.arches >>
+            cd "target/tools/$1"
+            dir=$PWD
+            if [ -n "<< parameters.exe >>" ]; then dir=$(cygpath -m "$PWD"); fi
+            {
+              echo "export KAP_CACHE_DIR='$KAP_CACHE_DIR'"
+              echo "export KAP_FFMPEG='$dir/ffmpeg<< parameters.exe >>'"
+              echo "export KAP_FFPROBE='$dir/ffprobe<< parameters.exe >>'"
+              echo "export KAP_GIFSICLE='$dir/gifsicle<< parameters.exe >>'"
+            } >>"$BASH_ENV"
+      - save_cache:
+          key: 'tools-v1-{{ arch }}-{{ checksum "scripts/build-ffmpeg.sh" }}-{{ checksum "scripts/fetch-tools.sh" }}'
+          paths: [target/kap-tools]
+  check:
+    parameters:
+      run: { type: string, default: "" }
+    steps:
+      - run:
+          name: Lint
+          no_output_timeout: 30m
+          command: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run:
+          name: Test
+          no_output_timeout: 30m
+          command: << parameters.run >> cargo test --workspace --locked
+  package:
+    parameters:
+      targets: { type: string }
+    steps:
+      - run:
+          name: Package
+          no_output_timeout: 30m
+          command: |
+            for target in << parameters.targets >>; do
+              rustup target add "$target"
+              KAP_TARGET=$target scripts/package.sh
+            done
+            mkdir packages
+            mv dist/Kap-* packages/
+      - persist_to_workspace: { root: ., paths: [packages] }
+
+jobs:
+  version:
+    docker: [{ image: cimg/base:current }]
+    resource_class: small
+    environment: *env
+    steps:
+      - checkout: { method: full }
+      - run:
+          name: Check the commit messages
+          command: |
+            if [ "$CIRCLE_BRANCH" != main ]; then scripts/check-commits.sh origin/main..HEAD; fi
+      - fetch-release-me
+      - run:
+          name: Find the next version
+          command: |
+            touch next-version
+            if [ "$CIRCLE_BRANCH" != main ]; then exit; fi
+            log=$(bash .release-me/release.sh --plugins=git --dry-run $RELEASE_OPTIONS)
+            echo "$log"
+            echo "$log" | sed -n 's/.*Skipped Git tag \[v\(.*\)\] in DRY-RUN mode.*/\1/p' >next-version
+            echo "Next release: $(cat next-version)"
+      - persist_to_workspace: { root: ., paths: [next-version] }
+
+  linux:
+    # The oldest supported Ubuntu, so that the packages run on it too.
+    machine: { image: "ubuntu-2204:current" }
+    resource_class: large
+    steps:
+      - checkout
+      - attach_workspace: { at: . }
+      - run:
+          name: Install libraries
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends pkg-config cmake clang libclang-dev mold \
+              libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev \
+              libfontconfig-dev libfreetype-dev libasound2-dev libvulkan1 mesa-vulkan-drivers xvfb
+      - set-up:
+          packages: |
+            sudo apt-get install -y --no-install-recommends git curl make ninja-build nasm perl python3 \
+              gcc g++ binutils libva-dev libdrm-dev libpulse-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-shape0-dev
+      - run:
+          name: Check the format
+          command: cargo fmt --all --check
+      - check: { run: xvfb-run -a }
+      - run:
+          name: Stop unless there is something to release
+          command: if [ ! -s next-version ]; then circleci-agent step halt; fi
+      - package: { targets: x86_64-unknown-linux-gnu }
+
+  windows:
+    machine: { image: "windows-server-2022-gui:current" }
+    resource_class: windows.medium
+    shell: bash.exe --login -eo pipefail
+    steps:
+      - checkout
+      - halt-without-release
+      - set-up:
+          exe: .exe
+          shell: MSYSTEM=UCRT64 CHERE_INVOKING=1 /c/tools/msys64/usr/bin/bash.exe -l
+          packages: |
+            choco install msys2 -y --no-progress
+            MSYSTEM=UCRT64 /c/tools/msys64/usr/bin/bash.exe -lc 'pacman -S --needed --noconfirm \
+              git curl make diffutils perl mingw-w64-ucrt-x86_64-{gcc,clang,cmake,ninja,nasm,pkgconf}'
+      - check
+      - package: { targets: x86_64-pc-windows-msvc }
+
+  macos:
+    macos: { xcode: "26.6" }
+    resource_class: m4pro.medium
+    steps:
+      - checkout
+      - halt-without-release
+      - set-up:
+          packages: brew install cmake ninja pkgconf nasm
+          arches: aarch64 x86_64
+      - check
+      - package: { targets: aarch64-apple-darwin x86_64-apple-darwin }
+
+  release:
+    docker: [{ image: cimg/base:current }]
+    environment: *env
+    steps:
+      - checkout: { method: full }
+      - halt-without-release
+      - fetch-release-me
+      - run:
+          name: Install the GitHub CLI
+          environment:
+            GH_VERSION: 2.108.0
+            GH_SHA256: 09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+          command: |
+            curl -fsSL -o /tmp/gh.tar.gz "https://github.com/cli/cli/releases/download/v$GH_VERSION/gh_${GH_VERSION}_linux_amd64.tar.gz"
+            echo "$GH_SHA256  /tmp/gh.tar.gz" | sha256sum --check
+            sudo tar -xzf /tmp/gh.tar.gz -C /usr/local --strip-components 1
+      - run:
+          name: Create the tag and the release
+          command: |
+            # CircleCI's own key can only read the repository.
+            git remote set-url origin https://github.com/dalisoft/kap-gpui.git
+            git config --global --unset-all url.ssh://git@github.com.insteadof || true
+            gh auth setup-git
+            git fetch origin main
+            # The commit that was built, even if main has moved on.
+            git checkout -B main "$CIRCLE_SHA1"
+            git branch --set-upstream-to origin/main
+            next=$(cat next-version)
+            bash .release-me/release.sh --plugins=git,github-release $RELEASE_OPTIONS
+            (cd packages && sha256sum Kap-* >SHA256SUMS)
+            gh release upload "v$next" packages/*
+
+workflows:
+  ci:
+    jobs:
+      - version
+      - linux: { requires: [version] }
+      - windows: { requires: [version], filters: { branches: { only: main } } }
+      - macos: { requires: [version], filters: { branches: { only: main } } }
+      - release:
+          requires: [linux, windows, macos]
+          context: kap-release
+          filters: { branches: { only: main } }

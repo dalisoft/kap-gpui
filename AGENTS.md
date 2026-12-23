@@ -56,7 +56,7 @@ ffmpeg, ffprobe and gifsicle run as separate programs. Never link them into the 
 
 ## Check
 
-Before every push, run the checks in [contributing.md](contributing.md#check): format, clippy without warnings, and all tests. GitHub Actions repeats them on each system and builds the packages. Heavy builds belong there, not on the maintainer's Mac.
+Before every push, run the checks in [contributing.md](contributing.md#check): format, clippy without warnings, and all tests. CircleCI repeats them and builds the packages. Never do release or ffmpeg builds on the maintainer's Mac. A full run costs several thousand of the 30,000 free credits of a month, so collect changes before a push to `main`, and use `[skip ci]` for documentation.
 
 Report results as they are. Say what failed, what was skipped and what was never tried on real hardware. The README may only claim what was measured or tested, with the conditions.
 

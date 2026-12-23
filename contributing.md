@@ -2,7 +2,7 @@
 
 ## Build
 
-Install [Rust](https://rustup.rs); the right version is picked up from `rust-toolchain.toml`. On Linux, also install the libraries listed in [the CI workflow](.github/workflows/ci.yml).
+Install [Rust](https://rustup.rs); the right version is picked up from `rust-toolchain.toml`. On Linux, also install the libraries listed in [the CI configuration](.circleci/config.yml).
 
 ```sh
 scripts/fetch-tools.sh target/debug # Once: ffmpeg, ffprobe and gifsicle
@@ -25,7 +25,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-GitHub Actions runs these on Linux, Windows and Intel Macs. For Apple silicon it only builds the package, because GitHub has too few of those machines, so run the tests on such a Mac before you push.
+CircleCI runs these on Linux for every push. Windows and Apple silicon follow on `main`, when there is something to release, because their machines use up the monthly credits quickly. Put `[skip ci]` in the message of a commit that needs no build, such as one with documentation only.
 
 ## Commit
 

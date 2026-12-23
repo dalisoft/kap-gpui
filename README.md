@@ -2,7 +2,7 @@
   <img src="packaging/kap.png" height="96" alt="Kap icon">
   <h3 align="center">Kap GPUI</h3>
   <p align="center">Kap, the open-source screen recorder, rewritten in Rust and GPUI for macOS, Linux and Windows</p>
-  <p align="center"><a href="https://github.com/dalisoft/kap-gpui/actions/workflows/ci.yml"><img src="https://github.com/dalisoft/kap-gpui/actions/workflows/ci.yml/badge.svg" alt="Build status"></a></p>
+  <p align="center"><a href="https://app.circleci.com/pipelines/github/dalisoft/kap-gpui"><img src="https://circleci.com/gh/dalisoft/kap-gpui/tree/main.svg?style=shield" alt="Build status"></a></p>
 </p>
 
 > This is a **fork of [Kap](https://github.com/wulkano/kap)** by [Wulkano](https://wulkano.com). It contains fixes and a full rewrite from Electron to Rust and [GPUI](https://www.gpui.rs), to make Kap cross-platform and faster. It is not an official Kap release, so please report problems [here](https://github.com/dalisoft/kap-gpui/issues) and not to the original project.
