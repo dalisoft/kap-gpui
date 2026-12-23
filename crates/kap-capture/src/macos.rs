@@ -282,6 +282,12 @@ fn bit_rate(width: usize, height: usize, fps: u32) -> i64 {
     ((width * height) as i64 * i64::from(fps) / 4).clamp(10_000_000, 200_000_000)
 }
 
+/// Apple's hardware encoders refuse H.264 above 4096x2304, and in software 5120x2880 reaches only
+/// about 30 fps. Every Apple Silicon Mac encodes H.265 of that size in hardware; Intel Macs may not.
+fn needs_hevc(width: usize, height: usize) -> bool {
+    cfg!(target_arch = "aarch64") && (width > 4096 || height > 2304)
+}
+
 /// Maps host time to file time, leaving pauses out.
 #[derive(Debug, Default)]
 struct Timeline {
@@ -626,15 +632,24 @@ fn string(value: &NSString) -> Retained<AnyObject> {
 
 fn video_settings(width: usize, height: usize, fps: u32) -> Settings {
     unsafe {
+        let (codec, profile) = if needs_hevc(width, height) {
+            // The value of `kVTProfileLevel_HEVC_Main_AutoLevel`.
+            (
+                symbol(AVVideoCodecTypeHEVC),
+                ns_string!("HEVC_Main_AutoLevel"),
+            )
+        } else {
+            (
+                symbol(AVVideoCodecTypeH264),
+                symbol(AVVideoProfileLevelH264HighAutoLevel),
+            )
+        };
         let compression = dictionary([
             (
                 symbol(AVVideoAverageBitRateKey),
                 int(bit_rate(width, height, fps)),
             ),
-            (
-                symbol(AVVideoProfileLevelKey),
-                string(symbol(AVVideoProfileLevelH264HighAutoLevel)),
-            ),
+            (symbol(AVVideoProfileLevelKey), string(profile)),
             (
                 symbol(AVVideoExpectedSourceFrameRateKey),
                 int(i64::from(fps)),
@@ -658,16 +673,12 @@ fn video_settings(width: usize, height: usize, fps: u32) -> Settings {
             ),
         ]);
         dictionary([
-            (
-                symbol(AVVideoCodecKey),
-                string(symbol(AVVideoCodecTypeH264)),
-            ),
+            (symbol(AVVideoCodecKey), string(codec)),
             (symbol(AVVideoWidthKey), int(width as i64)),
             (symbol(AVVideoHeightKey), int(height as i64)),
             (symbol(AVVideoCompressionPropertiesKey), compression.into()),
             (symbol(AVVideoColorPropertiesKey), color.into()),
-            // Allowed rather than required: an M1 Max rejects H.264 at 5120x2880 in hardware, and
-            // the software encoder that takes over manages about 30 fps there.
+            // Allowed rather than required, so that recording still works without it.
             (
                 symbol(AVVideoEncoderSpecificationKey),
                 dictionary([(

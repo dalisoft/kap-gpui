@@ -96,6 +96,14 @@ fn bit_rate_stays_in_range() {
 }
 
 #[test]
+fn only_sizes_beyond_hardware_h264_use_hevc() {
+    assert!(!needs_hevc(3840, 2160) && !needs_hevc(4096, 2304));
+    let apple_silicon = cfg!(target_arch = "aarch64");
+    assert_eq!(needs_hevc(5120, 2880), apple_silicon);
+    assert_eq!(needs_hevc(2880, 5120), apple_silicon);
+}
+
+#[test]
 fn frame_interval_is_a_tenth_shorter_than_a_frame() {
     for (fps, milliseconds) in [(30, 30), (60, 15)] {
         let interval = nanoseconds(minimum_frame_interval(fps));
