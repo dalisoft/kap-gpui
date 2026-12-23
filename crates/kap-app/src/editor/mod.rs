@@ -1,3 +1,5 @@
+pub mod dimensions;
+
 use gpui::App;
 use std::path::PathBuf;
 

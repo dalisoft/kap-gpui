@@ -31,6 +31,9 @@ interprocess = "2.4"
 raw-window-handle = "0.6"
 serde.workspace = true
 url = "2"
+# Windows: editor sound and export events.
+cpal = "0.18"
+futures = "0.3"
 
 # Single instance: who owns a socket or a pipe.
 [target.'cfg(unix)'.dependencies]

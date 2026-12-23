@@ -29,6 +29,7 @@ mod recovery;
 mod services;
 mod state;
 mod tray;
+mod ui;
 
 use gpui::{App, QuitMode};
 use gpui_component::Theme;
