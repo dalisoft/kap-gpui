@@ -269,10 +269,15 @@ const spawnSync = (file, args, options) => {
     const {pid, code, signal, timedOut} = JSON.parse(status);
     const convert = (data, kind) => {
       if (kind !== 'pipe') return null;
-      const buffer = toBuffer(data);
+      let buffer = toBuffer(data);
+      if (typeof options.maxBuffer === 'number') buffer = buffer.subarray(0, options.maxBuffer);
       return options.encoding && options.encoding !== 'buffer' ? buffer.toString(options.encoding) : buffer;
     };
     result = {pid, status: code, signal: signal === null ? null : signalName(signal), stdout: convert(stdout, spec.stdio[1]), stderr: convert(stderr, spec.stdio[2])};
+    const {maxBuffer} = options;
+    if (typeof maxBuffer === 'number' && (stdout.length > maxBuffer || stderr.length > maxBuffer)) {
+      result.error = Object.assign(new Error(`spawnSync ${file} ENOBUFS`), {code: 'ENOBUFS', errno: process.platform === 'darwin' ? -55 : -105, syscall: `spawnSync ${file}`, path: file, spawnargs: args});
+    }
     if (timedOut) result.error = Object.assign(new Error(`spawnSync ${file} ETIMEDOUT`), {code: 'ETIMEDOUT', errno: -60, syscall: `spawnSync ${file}`, path: file, spawnargs: args});
   } catch (error) {
     error.message = error.message.replace(/^spawn /, 'spawnSync ');

@@ -250,3 +250,21 @@ fn unread_child_output_does_not_outlive_the_plugin() {
     // The child goes on once the plugin is gone.
     wait_for("end of the child", || marker.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn spawn_sync_respects_max_buffer() {
+    let (result, _) = Fixture::new().share(
+        r#"
+        const {spawnSync, execFileSync} = require('child_process');
+        const result = spawnSync('head', ['-c', '100', '/dev/zero'], {maxBuffer: 10});
+        assert.strictEqual(result.error.code, 'ENOBUFS');
+        assert.strictEqual(result.stdout.length, 10);
+        assert.throws(() => execFileSync('head', ['-c', '100', '/dev/zero'], {maxBuffer: 10}), {code: 'ENOBUFS'});
+        const fits = spawnSync('head', ['-c', '100', '/dev/zero'], {maxBuffer: 100});
+        assert.strictEqual(fits.error, undefined);
+        assert.strictEqual(fits.stdout.length, 100);
+        "#,
+    );
+    result.unwrap();
+}
