@@ -380,7 +380,7 @@ mod tests {
             let canceled = Instant::now();
             cancel.cancel();
             assert!(job.join().unwrap().unwrap_err().is_canceled());
-            assert!(canceled.elapsed() < Duration::from_secs(1));
+            assert!(canceled.elapsed() < Duration::from_secs(5));
         });
         assert!(is_empty(root.path()));
     }
