@@ -90,6 +90,42 @@ fn callbacks_added_by_jobs_run_at_once() {
 }
 
 #[test]
+fn sends_large_bodies_whole() {
+    let server = Server::new(|_| ok("done"));
+    let (result, _) = Fixture::new().share(&format!(
+        r#"
+        const http = require('http');
+        const body = Buffer.alloc(1000003);
+        for (let index = 0; index < body.length; index += 997) body[index] = index;
+        const send = headers => new Promise((resolve, reject) => {{
+            const request = http.request('{}/', {{method: 'POST', headers}}, response => {{
+                const parts = [];
+                response.on('data', part => parts.push(part));
+                response.on('end', () => resolve(Buffer.concat(parts).toString()));
+            }});
+            request.on('error', reject);
+            request.end(body);
+        }});
+        assert.strictEqual(await send({{}}), 'done');
+        assert.strictEqual(await send({{'Content-Length': body.length}}), 'done');
+        "#,
+        server.url
+    ));
+    result.unwrap();
+    let mut body = vec![0; 1_000_003];
+    for index in (0..body.len()).step_by(997) {
+        body[index] = index as u8;
+    }
+    let received = server.received();
+    assert_eq!(received.len(), 2);
+    for request in received {
+        assert_eq!(request.headers["content-length"], "1000003");
+        assert!(!request.headers.contains_key("transfer-encoding"));
+        assert!(request.body == body);
+    }
+}
+
+#[test]
 fn sessions_run_timers_between_hooks_and_end_when_replaced() {
     let fixture = Fixture::new();
     let log = fixture.dir.path().join("log");

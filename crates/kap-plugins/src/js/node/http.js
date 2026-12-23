@@ -21,6 +21,9 @@ const STATUS_CODES = {
 // Repeated headers that Node keeps only once.
 const SINGLE = new Set(['age', 'authorization', 'content-length', 'content-type', 'etag', 'expires', 'from', 'host', 'if-modified-since', 'if-unmodified-since', 'last-modified', 'location', 'max-forwards', 'proxy-authorization', 'referer', 'retry-after', 'server', 'user-agent']);
 
+// Larger bodies are handed over in parts of this size instead of being copied as a whole.
+const PART = 256 * 1024;
+
 class Agent extends EventEmitter {
   constructor(options) {
     super();
@@ -294,13 +297,25 @@ class ClientRequest extends Writable {
     if (this._closed || this.res) return callback();
     // `end(data)` without an earlier write sends a plain body with a known length.
     if (!this.headersSent && this._ending) {
-      this._send(chunk, false);
-      return callback();
+      if (chunk.length <= PART) {
+        this._send(chunk, false);
+        return callback();
+      }
+      if (!this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) this.setHeader('Content-Length', chunk.length);
+      this._send(undefined, true);
+      return this._writeParts(chunk, 0, callback);
     }
     if (!this.headersSent) this._send(undefined, true);
     this.socket.bytesWritten += chunk.length;
     this._writeCallback = callback;
     native.httpWrite(this._id, chunk);
+  }
+
+  // Continues after an early response, as the server may still read the rest.
+  _writeParts(chunk, offset, callback) {
+    if (this._closed || offset >= chunk.length) return callback();
+    this._writeCallback = () => this._writeParts(chunk, offset + PART, callback);
+    native.httpWrite(this._id, chunk.subarray(offset, offset + PART));
   }
 
   _final(callback) {
@@ -318,13 +333,14 @@ class ClientRequest extends Writable {
   }
 
   _abortNative() {
-    if (this._id !== undefined && !this._closed) native.httpAbort(this._id);
     this._close();
   }
 
   _close() {
     if (this._closed) return;
     this._closed = true;
+    // Also after a complete response, or the native side of every request stays until the plugin ends.
+    if (this._id !== undefined) native.httpAbort(this._id);
     clearTimeout(this._idleTimer);
     if (this._operation) this._operation.release();
     const callback = this._writeCallback;
@@ -353,7 +369,6 @@ class ClientRequest extends Writable {
   destroy(error) {
     if (this._closed) return this;
     const response = this.res;
-    if (this._id !== undefined) native.httpAbort(this._id);
     if (response) {
       response.aborted = true;
       this._close();
