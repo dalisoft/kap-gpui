@@ -8,6 +8,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
+    sync::mpsc,
     time::Duration,
 };
 
@@ -15,6 +16,8 @@ use std::{
 pub type Request = Vec<String>;
 
 const MAX_REQUEST: u64 = 1 << 20;
+/// How long a later launch waits for the first one, which may hang.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub enum Instance {
     First {
@@ -39,7 +42,7 @@ pub fn acquire(dir: &Path, request: &Request) -> io::Result<Instance> {
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
-            forward(dir, request)?;
+            forward_within(REPLY_TIMEOUT, dir, request)?;
             return Ok(Instance::Forwarded);
         }
         // Some network file systems have no locks. Two instances are better than none.
@@ -285,6 +288,22 @@ fn receive(stream: Stream) -> io::Result<Request> {
     Ok(request)
 }
 
+/// [`forward`] on its own thread, because pipes have no timeouts. A thread that is still waiting
+/// ends with the process.
+fn forward_within(limit: Duration, dir: &Path, request: &Request) -> io::Result<()> {
+    let (done, result) = mpsc::channel();
+    let (dir, request) = (dir.to_path_buf(), request.clone());
+    std::thread::Builder::new()
+        .name("forward".into())
+        .spawn(move || _ = done.send(forward(&dir, &request)))?;
+    result.recv_timeout(limit).unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("it did not answer within {} seconds", limit.as_secs()),
+        ))
+    })
+}
+
 fn forward(dir: &Path, request: &Request) -> io::Result<()> {
     let mut attempts = 0;
     let stream = loop {
@@ -306,7 +325,14 @@ fn forward(dir: &Path, request: &Request) -> io::Result<()> {
     reader.get_mut().write_all(line.as_bytes())?;
     line.clear();
     reader.read_line(&mut line)?;
-    Ok(())
+    if line == "ok\n" {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "it did not accept the request",
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -332,6 +358,30 @@ mod tests {
             Instance::Forwarded
         ));
         assert_eq!(requests.recv_blocking().unwrap(), request);
+    }
+
+    #[test]
+    fn a_stuck_first_instance_is_given_up_on() {
+        let dir = tempfile::tempdir().unwrap();
+        // Accepts connections but never reads or answers them.
+        let _listener = os::listener(dir.path()).unwrap();
+        let limit = Duration::from_millis(200);
+        let error = forward_within(limit, dir.path(), &vec![]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_request_without_a_reply_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = os::listener(dir.path()).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut reader = BufReader::new(listener.accept().unwrap());
+            reader.read_line(&mut String::new()).unwrap();
+        });
+        let limit = Duration::from_secs(5);
+        let error = forward_within(limit, dir.path(), &vec![]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        server.join().unwrap();
     }
 
     #[cfg(unix)]
