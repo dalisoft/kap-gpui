@@ -12,6 +12,8 @@ use std::{
 };
 
 const POLL: Duration = Duration::from_millis(20);
+/// First wait for the exit status once standard output has closed; it doubles up to `POLL`.
+const EXITING: Duration = Duration::from_micros(100);
 /// How long to wait for the pipes after the child is gone; a grandchild may still hold them.
 const DRAIN: Duration = Duration::from_millis(500);
 const TAIL_BYTES: usize = 16 * 1024;
@@ -70,11 +72,16 @@ pub(crate) fn run(job: &Job, mut on_line: impl FnMut(&str)) -> Result<()> {
         let _ = tail_sender.send(read_tail(stderr));
     });
 
+    let mut exiting = EXITING;
     let status = loop {
         match lines.recv_timeout(POLL) {
             Ok(line) => on_line(&line),
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => thread::sleep(POLL),
+            // A child closes its pipes just before it can be reaped.
+            Err(RecvTimeoutError::Disconnected) => {
+                thread::sleep(exiting);
+                exiting = (exiting * 2).min(POLL);
+            }
         }
         job.cancel.check()?;
         if let Some(status) = child.0.try_wait()? {
