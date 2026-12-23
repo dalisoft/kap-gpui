@@ -19,12 +19,15 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
+    thread,
     time::{Duration, SystemTime},
 };
 
 /// Time for a plugin's module code to run.
 const LOAD_LIMIT: Duration = Duration::from_secs(20);
+/// Time past a limit for the runtime to stop by itself, before it gets canceled.
+const OVERDUE: Duration = Duration::from_secs(1);
 
 pub struct Shared {
     dir: PathBuf,
@@ -32,10 +35,65 @@ pub struct Shared {
     registry: String,
     deep_links: Arc<DeepLinks>,
     loaded: Mutex<HashMap<String, (Stamp, Arc<Plugin>)>>,
-    sessions: Mutex<HashMap<(String, String), Arc<Session>>>,
+    sessions: Mutex<HashMap<(String, String), Recording>>,
     /// One installation or removal at a time.
     changing: Mutex<()>,
+    load_limit: Duration,
+    hook_limit: Duration,
 }
+
+/// The runtime looks at its time limit only while JavaScript runs, so a plugin waiting for a child
+/// process, e.g. `execSync`, would not stop. Canceling also ends that.
+struct Watchdog {
+    cancel: CancelToken,
+    /// Dropped to stop the thread.
+    done: mpsc::Sender<()>,
+    thread: Option<thread::JoinHandle<bool>>,
+}
+
+impl Watchdog {
+    fn start(cancel: CancelToken, limit: Duration) -> Self {
+        let (done, wait) = mpsc::channel::<()>();
+        let token = cancel.clone();
+        let thread = thread::Builder::new().spawn(move || {
+            let overdue =
+                wait.recv_timeout(limit + OVERDUE) == Err(mpsc::RecvTimeoutError::Timeout);
+            if overdue {
+                token.cancel();
+            }
+            overdue
+        });
+        if let Err(error) = &thread {
+            log::error!("could not watch a plugin: {error}");
+        }
+        Self {
+            cancel,
+            done,
+            thread: thread.ok(),
+        }
+    }
+
+    /// Says that the plugin was too slow, instead of that someone canceled it.
+    fn check<T>(self, result: Result<T>, plugin: &str) -> Result<T> {
+        let Self {
+            cancel,
+            done,
+            thread,
+        } = self;
+        drop(done);
+        let overdue = thread.is_some_and(|thread| thread.join().unwrap_or(false));
+        if overdue && cancel.is_canceled() && result.is_err() {
+            Err(Error::other(format!(
+                "The plugin “{plugin}” did not finish in time"
+            )))
+        } else {
+            result
+        }
+    }
+}
+
+/// A record service's runtime and the token that ends it.
+type Recording = (Arc<Session>, CancelToken);
 
 /// Changes whenever a plugin's files are replaced.
 type Stamp = (PathBuf, Option<SystemTime>);
@@ -145,6 +203,8 @@ impl Shared {
             loaded: Mutex::default(),
             sessions: Mutex::default(),
             changing: Mutex::default(),
+            load_limit: LOAD_LIMIT,
+            hook_limit: HOOK_LIMIT,
         };
         shared.recover();
         shared
@@ -277,7 +337,7 @@ impl Shared {
     fn describe(&self, plugin: &Plugin) -> Result<Description> {
         let request = json!({"action": "describe", "entry": plugin.entry});
         let environment = self.environment(plugin, CancelToken::new());
-        let result = session::run(environment, request, Some(LOAD_LIMIT))?;
+        let result = run_limited(environment, request, self.load_limit)?;
         Ok(serde_json::from_value(result)?)
     }
 
@@ -380,7 +440,7 @@ impl Shared {
                 let request = self.request(&plugin, "didInstall", json!({}));
                 let environment = self.environment(&plugin, CancelToken::new());
                 // As in the old app, a failing hook doesn't undo the installation.
-                if let Err(error) = session::run(environment, request, Some(HOOK_LIMIT)) {
+                if let Err(error) = run_limited(environment, request, self.hook_limit) {
                     log::warn!("{name}: didInstall failed: {error}");
                 }
             }
@@ -444,7 +504,7 @@ impl Shared {
             Ok(plugin) if plugin.hooks.iter().any(|hook| hook == "willUninstall") => {
                 let request = self.request(&plugin, "willUninstall", json!({}));
                 let environment = self.environment(&plugin, CancelToken::new());
-                if let Err(error) = session::run(environment, request, Some(HOOK_LIMIT)) {
+                if let Err(error) = run_limited(environment, request, self.hook_limit) {
                     log::warn!("{name}: willUninstall failed: {error}");
                 }
             }
@@ -466,7 +526,7 @@ impl Shared {
         self.sessions
             .lock()
             .unwrap()
-            .retain(|(plugin, _), session| {
+            .retain(|(plugin, _), (session, _)| {
                 if plugin == name {
                     session.stop();
                 }
@@ -511,9 +571,10 @@ impl Shared {
             let request = self.request(&plugin, "didConfigChange", fields);
             let environment = self.environment(&plugin, CancelToken::new());
             // May download things, so the settings window doesn't wait for it.
+            let limit = self.hook_limit;
             session::spawn(move || {
                 let name = environment.name.clone();
-                if let Err(error) = session::run(environment, request, Some(HOOK_LIMIT)) {
+                if let Err(error) = run_limited(environment, request, limit) {
                     log::warn!("{name}: didConfigChange failed: {error}");
                 }
             });
@@ -619,13 +680,13 @@ impl Shared {
             }
             // Left over from a recording that never stopped.
             if hook == RecordHook::WillStart
-                && let Some(stale) = session.take()
+                && let Some((stale, _)) = session.take()
             {
                 stale.stop();
             }
         }
         if !found.hooks.iter().any(|name| name == function) {
-            if last && let Some(session) = session {
+            if last && let Some((session, _)) = session {
                 session.stop();
             }
             return Ok(RecordOutcome {
@@ -655,26 +716,28 @@ impl Shared {
         });
         let request = self.request(&plugin, "record", fields);
         let result = if recording {
-            let session = session.unwrap_or_else(|| {
-                let environment = self.environment(&plugin, CancelToken::new());
-                Arc::new(Session::start(environment))
+            let (session, cancel) = session.unwrap_or_else(|| {
+                let cancel = CancelToken::new();
+                let environment = self.environment(&plugin, cancel.clone());
+                (Arc::new(Session::start(environment)), cancel)
             });
             if !last {
                 let mut sessions = self.sessions.lock().unwrap();
-                sessions.insert(key.clone(), session.clone());
+                sessions.insert(key.clone(), (session.clone(), cancel.clone()));
             }
-            let result = session.call(request, last);
+            let watchdog = Watchdog::start(cancel, self.hook_limit);
+            let result = watchdog.check(session.call(request, last), pretty(name));
             if result.is_err() {
                 // A timed out runtime is gone, so the next hook starts a new one.
                 self.sessions
                     .lock()
                     .unwrap()
-                    .retain(|_, other| !Arc::ptr_eq(other, &session) || !session.ended());
+                    .retain(|_, (other, _)| !Arc::ptr_eq(other, &session) || !session.ended());
             }
             result?
         } else {
             let environment = self.environment(&plugin, CancelToken::new());
-            session::run(environment, request, Some(HOOK_LIMIT))?
+            run_limited(environment, request, self.hook_limit)?
         };
         Ok(RecordOutcome {
             recording_name: result["recordingName"].as_str().map(str::to_owned),
@@ -688,6 +751,13 @@ impl Shared {
             log::warn!("got a link for the plugin “{name}”, which didn't wait for one");
         }
     }
+}
+
+/// `session::run` with a limit that also holds while the plugin waits for a child process.
+fn run_limited(environment: Environment, request: Value, limit: Duration) -> Result<Value> {
+    let name = environment.pretty_name.clone();
+    let watchdog = Watchdog::start(environment.cancel.clone(), limit);
+    watchdog.check(session::run(environment, request, Some(limit)), &name)
 }
 
 fn service(described: DescribedService) -> Service {
@@ -718,4 +788,66 @@ fn folders(path: &Path) -> Vec<String> {
         })
         .filter_map(|name| name.into_string().ok())
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    struct Nothing;
+
+    impl Host for Nothing {
+        fn copy_to_clipboard(&self, _: &str) {}
+        fn notify(&self, _: &str, _: &str) {}
+        fn open_url(&self, _: &str) {}
+        fn reveal(&self, _: &Path) {}
+    }
+
+    fn plugin(dir: &Path, code: &str) -> Shared {
+        let root = dir.join("dev/kap-slow");
+        fs::create_dir_all(&root).unwrap();
+        let manifest = r#"{"name": "kap-slow", "version": "1.0.0"}"#;
+        fs::write(root.join("package.json"), manifest).unwrap();
+        fs::write(root.join("index.js"), code).unwrap();
+        let mut shared = Shared::new(dir.to_owned(), Arc::new(Nothing), "");
+        shared.load_limit = Duration::from_secs(1);
+        shared.hook_limit = Duration::from_secs(1);
+        shared
+    }
+
+    #[test]
+    fn limits_end_waiting_for_a_child_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let wait = "require('child_process').execSync('sleep 30')";
+        let started = Instant::now();
+        let loading = plugin(dir.path(), wait).installed();
+        let problem = loading[0].problem.clone().unwrap();
+        assert!(problem.contains("did not finish in time"), "{problem}");
+
+        let code = format!(
+            "exports.recordServices = [{{title: 'R', willStartRecording: () => {{ {wait} }}, willEnable: () => {{ {wait} }}}}];"
+        );
+        let shared = plugin(dir.path(), &code);
+        let options = kap_core::CaptureOptions {
+            display_id: 0,
+            crop: None,
+            fps: 30,
+            show_cursor: false,
+            highlight_clicks: false,
+            audio_input: None,
+            output: "out.mp4".into(),
+        };
+        for hook in [RecordHook::WillStart, RecordHook::WillEnable] {
+            let error = shared
+                .record_hook("kap-slow", "R", hook, &options, json!({}))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("did not finish in time"),
+                "{error}"
+            );
+        }
+        assert!(shared.sessions.lock().unwrap().is_empty());
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
 }
