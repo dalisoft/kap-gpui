@@ -89,11 +89,13 @@ else
   download https://www.lcdf.org/gifsicle/gifsicle-1.96.tar.gz fd23d279681a6dfe3c15264e33f344045b3ba473da4d19f49e67a50994b077fb "$work/gifsicle.tar.gz"
   mkdir "$work/gifsicle"
   tar -xzf "$work/gifsicle.tar.gz" -C "$work/gifsicle" --strip-components 1
-  flags=-O2
+  flags=-O2 host=()
   if [ "$os" = macos ]; then
+    # Lets configure know that it may not be able to run what it compiles.
+    host=("--host=$arch-apple-darwin")
     flags="-O2 -arch $([ "$arch" = aarch64 ] && echo arm64 || echo x86_64) -mmacosx-version-min=13.0"
   fi
-  (cd "$work/gifsicle" && ./configure --disable-gifview --disable-gifdiff CFLAGS="$flags" LDFLAGS="$flags" && make -j4) >"$work/log" 2>&1 || { tail -30 "$work/log" >&2; exit 1; }
+  (cd "$work/gifsicle" && ./configure ${host[@]+"${host[@]}"} --disable-gifview --disable-gifdiff CFLAGS="$flags" LDFLAGS="$flags" && make -j4) >"$work/log" 2>&1 || { tail -30 "$work/log" >&2; exit 1; }
   cp "$work/gifsicle/src/gifsicle" "$dir/"
 fi
 chmod +x "$dir"/*
