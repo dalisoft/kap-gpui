@@ -84,6 +84,7 @@ commands:
             mkdir -p target
             cat Cargo.toml Cargo.lock rust-toolchain.toml >target/rust-key
             cat scripts/build-ffmpeg.sh scripts/fetch-tools.sh >target/tools-key
+            date +%G-%V >target/week
             if [ -s next-version ]; then scripts/set-version.sh "$(cat next-version)"; fi
             # It helps repeated builds of the same files only, and takes much space in the cache.
             echo 'export CARGO_INCREMENTAL=0' >>"$BASH_ENV"
@@ -134,8 +135,10 @@ commands:
               echo "export KAP_FFPROBE='$dir/ffprobe<< parameters.exe >>'"
               echo "export KAP_GIFSICLE='$dir/gifsicle<< parameters.exe >>'"
             } >>"$BASH_ENV"
+      # CircleCI deletes a cache after 15 days. A new copy each week keeps ffmpeg from being built again;
+      # restoring takes the newest one, as it asks for the start of the name only.
       - save_cache:
-          key: 'tools-v2-<< parameters.cache >>-all-{{ checksum "target/tools-key" }}'
+          key: 'tools-v2-<< parameters.cache >>-all-{{ checksum "target/tools-key" }}-{{ checksum "target/week" }}'
           paths: [target/kap-tools]
   get-tools:
     parameters:
