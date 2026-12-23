@@ -40,10 +40,10 @@ Hardware encoding makes larger files than x265 at the same quality. That is know
 | `crates/kap-capture` | Screen and sound recording for each system |
 | `crates/kap-core` | Conversion, hardware detection, settings, history |
 | `crates/kap-plugins` | Plugin runtime and installation |
-| `packaging`, `scripts` | Packages, pinned ffmpeg and gifsicle downloads, version and commit checks |
+| `packaging`, `scripts` | Packages, the ffmpeg build, the pinned gifsicle download, version and commit checks |
 | `docs/plugins.md` | The plugin API |
 
-ffmpeg, ffprobe and gifsicle run as separate programs. Never link them into the app: they are GPL, and Kap is MIT.
+ffmpeg, ffprobe and gifsicle run as separate programs. Never link them into the app: they are GPL, and Kap is MIT. `scripts/build-ffmpeg.sh` builds ffmpeg with only the codec libraries that Kap uses. Never add `--enable-nonfree`: such a build may not be distributed.
 
 ## Code
 
@@ -99,3 +99,4 @@ Keep [LICENSE.md](LICENSE.md) and the credits of the original project. Add new a
 - Recording and hardware encoding on real Intel, NVIDIA and AMD computers, and on Windows, are untested.
 - The macOS builds are not notarized.
 - Dark mode, the conversion view, plugin settings and dialogs still need a side-by-side comparison with Kap 3.
+- `scripts/build-ffmpeg.sh` has never run to the end on any system, so neither have the packages that use it, nor the signing of its libraries on macOS.

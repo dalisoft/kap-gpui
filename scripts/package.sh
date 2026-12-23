@@ -28,8 +28,17 @@ case "$target" in
     identity=${KAP_SIGN_IDENTITY:--}
     options=()
     [ "$identity" = - ] || options=(--options runtime)
+    for lib in "$app"/Contents/MacOS/*.dylib; do
+      codesign --force ${options[@]+"${options[@]}"} --sign "$identity" "$lib"
+    done
+    tool_options=(${options[@]+"${options[@]}"})
+    # The hardened runtime compares the teams of a program and its libraries. A certificate without
+    # a team never matches, not even itself.
+    if [ "$identity" != - ] && codesign -dv "$lib" 2>&1 | grep '^TeamIdentifier=not set' >/dev/null; then
+      tool_options+=(--entitlements packaging/tools.plist)
+    fi
     for tool in ffmpeg ffprobe gifsicle; do
-      codesign --force ${options[@]+"${options[@]}"} --sign "$identity" "$app/Contents/MacOS/$tool"
+      codesign --force ${tool_options[@]+"${tool_options[@]}"} --sign "$identity" "$app/Contents/MacOS/$tool"
     done
     codesign --force ${options[@]+"${options[@]}"} --entitlements packaging/entitlements.plist --sign "$identity" "$app"
     codesign --verify --deep --strict "$app"

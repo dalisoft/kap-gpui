@@ -113,7 +113,7 @@ Read the [contribution guide](contributing.md).
 - [Wulkano](https://wulkano.com) and the [contributors of Kap](https://github.com/wulkano/kap/graphs/contributors), who created and designed the original [Kap](https://github.com/wulkano/kap). This project keeps their design, icons and history.
 - [Davlatjon Shavkatov](https://github.com/dalisoft), author of this fork and the rewrite.
 - [GPUI](https://www.gpui.rs) by Zed Industries and [GPUI Component](https://github.com/longbridge/gpui-component) by Longbridge, for the interface.
-- [FFmpeg](https://ffmpeg.org) and [Gifsicle](https://www.lcdf.org/gifsicle), which do the video and GIF work. The downloads include them as separate programs under their own licenses (GPL). The builds come from [ffmpeg-static](https://github.com/eugeneware/ffmpeg-static) and [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds).
+- [FFmpeg](https://ffmpeg.org) and [Gifsicle](https://www.lcdf.org/gifsicle), which do the video and GIF work. The downloads include them as separate programs under their own licenses (GPL). FFmpeg is built with [x264](https://www.videolan.org/developers/x264.html), [x265](https://www.x265.org), [libaom](https://aomedia.googlesource.com/aom), [libvpx](https://chromium.googlesource.com/webm/libvpx) and [Opus](https://opus-codec.org) by [`scripts/build-ffmpeg.sh`](scripts/build-ffmpeg.sh). That script has the address and the exact version of every source, the changes and all build options; [`scripts/fetch-tools.sh`](scripts/fetch-tools.sh) has those of Gifsicle. The scripts of a release are in the source code attached to it.
 - [Oxc](https://oxc.rs), which reads the JavaScript of plugins.
 - [release-me](https://github.com/dalisoft/release-me), which makes the releases.
 

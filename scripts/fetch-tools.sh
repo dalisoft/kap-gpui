@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Downloads pinned ffmpeg/ffprobe builds and gifsicle into a folder: fetch-tools.sh <dir> [os] [arch]
-# Linux and Windows get the shared-library builds, so ffmpeg and ffprobe share one copy of the codecs.
-# The builds include x265 plus the VideoToolbox, NVENC/NVDEC, Quick Sync, AMF and VA-API backends
-# their OS supports. Bump the version, URL and hash together.
-# Downloads are kept in KAP_CACHE_DIR (by default the user's cache folder) under their SHA-256.
+# Puts ffmpeg, ffprobe and gifsicle into a folder: fetch-tools.sh <dir> [os] [arch]
+# build-ffmpeg.sh makes the first two, with their libraries. For gifsicle, bump the version, URL and
+# hash together. KAP_CACHE_DIR (by default the user's cache folder) keeps the build, and downloads
+# under their SHA-256.
 set -euo pipefail
 
 dir=${1:?Usage: fetch-tools.sh <dir> [macos|linux|windows] [x86_64|aarch64]}
@@ -37,50 +36,21 @@ download() { # url sha256 file
   mkdir -p "$cache" && cp "$3" "$cache/$2.$$" && mv -f "$cache/$2.$$" "$cache/$2" || rm -f "$cache/$2.$$"
 }
 
-static=https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1
-btbn=https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55
-
-case "$os-$arch" in
-  macos-aarch64)
-    download $static/ffmpeg-darwin-arm64 a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584 "$dir/ffmpeg"
-    download $static/ffprobe-darwin-arm64 bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64 "$dir/ffprobe"
-    ;;
-  macos-x86_64)
-    download $static/ffmpeg-darwin-x64 ebdddc936f61e14049a2d4b549a412b8a40deeff6540e58a9f2a2da9e6b18894 "$dir/ffmpeg"
-    download $static/ffprobe-darwin-x64 fa3add0ce901f7241abe0dfc0155d958fc834aca3f8ce61f87cc712ae669c1e0 "$dir/ffprobe"
-    ;;
-  linux-*)
-    if [ "$arch" = aarch64 ]; then
-      target=linuxarm64 hash=f7eafbd3f87f37ebf07e4185c1e69132476eb9f9640d36873f999307ad0be32a
-    else
-      target=linux64 hash=85073619134aceab23f39b27e60fc7fed27a59e15b40ad12555b172bf4b595a5
-    fi
-    download $btbn-$target-gpl-shared-9.1.tar.xz $hash "$work/ffmpeg.tar.xz"
-    tar -xJf "$work/ffmpeg.tar.xz" -C "$work" --strip-components 1
-    # The programs look for their libraries in ../lib, so they go in bin/ with links beside the app.
-    mkdir -p "$dir/bin" "$dir/lib"
-    cp "$work/bin/ffmpeg" "$work/bin/ffprobe" "$dir/bin/"
-    # Only the names the loader asks for (libfoo.so.N), each as a real file.
-    for lib in "$work"/lib/*.so.*; do
-      if [ -L "$lib" ]; then cp -L "$lib" "$dir/lib/"; fi
-    done
-    ln -sf bin/ffmpeg bin/ffprobe "$dir/"
-    ;;
-  windows-*)
-    if [ "$arch" = aarch64 ]; then
-      target=winarm64 hash=5345e39b2db418beea68b6a89786510136075ab01c2ac4907d2fca0a5279197a
-    else
-      target=win64 hash=65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4
-    fi
-    download $btbn-$target-gpl-shared-9.1.zip $hash "$work/ffmpeg.zip"
-    if command -v unzip >/dev/null; then
-      unzip -q "$work/ffmpeg.zip" -d "$work"
-    else # Git Bash has no unzip, but the tar of Windows reads zip files.
-      (cd "$work" && "$(cygpath "$SYSTEMROOT")/System32/tar.exe" -xf ffmpeg.zip)
-    fi
-    cp "$work"/ffmpeg-*/bin/ffmpeg.exe "$work"/ffmpeg-*/bin/ffprobe.exe "$work"/ffmpeg-*/bin/*.dll "$dir/"
-    ;;
-esac
+# ffmpeg and ffprobe are built once and kept under the hash of the script that builds them.
+build=$(dirname "$0")/build-ffmpeg.sh
+built=$cache/ffmpeg-$(sha256 "$build")-$os-$arch
+if [ ! -d "$built" ]; then
+  "$build" "$work/built" "$os" "$arch"
+  # Renamed into place, so another run never finds half a build.
+  mkdir -p "$cache"
+  rm -rf "$built.$$"
+  cp -R "$work/built" "$built.$$"
+  mv "$built.$$" "$built"
+fi
+for file in "$built"/*; do
+  rm -f "$dir/${file##*/}" # It may be a link, or a program that macOS has already checked.
+  cp "$file" "$dir/"
+done
 
 # gifsicle shrinks GIF exports.
 if [ "$os" = windows ]; then
