@@ -135,9 +135,10 @@ impl SettingsStore {
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
+    // Serialized first: writing straight to the file costs a system call per JSON token.
+    let json = serde_json::to_vec_pretty(value)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&mut file, value)?;
-    file.flush()?;
+    file.write_all(&json)?;
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
