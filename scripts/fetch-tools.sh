@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Downloads pinned ffmpeg/ffprobe builds and gifsicle into a folder: fetch-tools.sh <dir> [os] [arch]
+# Linux and Windows get the shared-library builds, so ffmpeg and ffprobe share one copy of the codecs.
 # The builds include x265 plus the VideoToolbox, NVENC/NVDEC, Quick Sync, AMF and VA-API backends
 # their OS supports. Bump the version, URL and hash together.
 set -euo pipefail
@@ -43,23 +44,30 @@ case "$os-$arch" in
     ;;
   linux-*)
     if [ "$arch" = aarch64 ]; then
-      target=linuxarm64 hash=4d1269102e02fc809d6564c8c914b955e8210c7cda4a0ae6abaa8601a6388c0f
+      target=linuxarm64 hash=f7eafbd3f87f37ebf07e4185c1e69132476eb9f9640d36873f999307ad0be32a
     else
-      target=linux64 hash=1baa4ab43583a6c9882e7c7e61ed3bf16f8f09254c9a4265d616c30fe1fdf173
+      target=linux64 hash=85073619134aceab23f39b27e60fc7fed27a59e15b40ad12555b172bf4b595a5
     fi
-    download $btbn-$target-gpl-9.1.tar.xz $hash "$work/ffmpeg.tar.xz"
+    download $btbn-$target-gpl-shared-9.1.tar.xz $hash "$work/ffmpeg.tar.xz"
     tar -xJf "$work/ffmpeg.tar.xz" -C "$work" --strip-components 1
-    cp "$work/bin/ffmpeg" "$work/bin/ffprobe" "$dir/"
+    # The programs look for their libraries in ../lib, so they go in bin/ with links beside the app.
+    mkdir -p "$dir/bin" "$dir/lib"
+    cp "$work/bin/ffmpeg" "$work/bin/ffprobe" "$dir/bin/"
+    # Only the names the loader asks for (libfoo.so.N), each as a real file.
+    for lib in "$work"/lib/*.so.*; do
+      if [ -L "$lib" ]; then cp -L "$lib" "$dir/lib/"; fi
+    done
+    ln -sf bin/ffmpeg bin/ffprobe "$dir/"
     ;;
   windows-*)
     if [ "$arch" = aarch64 ]; then
-      target=winarm64 hash=aacf1a4bb73a3da118361d0a7e02dc9a3ebbd805b9218994b1a1cfad2579b73f
+      target=winarm64 hash=5345e39b2db418beea68b6a89786510136075ab01c2ac4907d2fca0a5279197a
     else
-      target=win64 hash=9eed0a1d7afe36f2ecb44c03104a545c62ef87cc017f7d862ea18bffe0204a14
+      target=win64 hash=65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4
     fi
-    download $btbn-$target-gpl-9.1.zip $hash "$work/ffmpeg.zip"
+    download $btbn-$target-gpl-shared-9.1.zip $hash "$work/ffmpeg.zip"
     unzip -q "$work/ffmpeg.zip" -d "$work"
-    cp "$work"/ffmpeg-*/bin/ffmpeg.exe "$work"/ffmpeg-*/bin/ffprobe.exe "$dir/"
+    cp "$work"/ffmpeg-*/bin/ffmpeg.exe "$work"/ffmpeg-*/bin/ffprobe.exe "$work"/ffmpeg-*/bin/*.dll "$dir/"
     ;;
 esac
 
