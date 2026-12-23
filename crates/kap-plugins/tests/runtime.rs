@@ -90,6 +90,28 @@ fn callbacks_added_by_jobs_run_at_once() {
 }
 
 #[test]
+fn converts_binary_strings() {
+    let (result, _) = Fixture::new().share(
+        r#"
+        const all = Buffer.from(Array.from({length: 256}, (_, index) => index));
+        for (const name of ['latin1', 'binary']) {
+            const text = all.toString(name);
+            assert.strictEqual(text, String.fromCharCode(...all));
+            assert.deepStrictEqual(Buffer.from(text, name), all);
+            assert.strictEqual(Buffer.byteLength(text, name), 256);
+            assert.strictEqual(all.toString(name, 0xE8, 0xEA), 'èé');
+        }
+        assert.deepStrictEqual([...Buffer.from('aĀ€', 'latin1')], [0x61, 0x00, 0xAC]);
+        assert.deepStrictEqual([...Buffer.from('😀\uD83D!', 'latin1')], [0x3D, 0x00, 0x3D, 0x21]);
+        assert.deepStrictEqual([...Buffer.from('abc', 'latin1')], [0x61, 0x62, 0x63]);
+        assert.strictEqual(Buffer.from('').toString('latin1'), '');
+        assert.strictEqual(btoa(atob('/+7dzLs=')), '/+7dzLs=');
+        "#,
+    );
+    result.unwrap();
+}
+
+#[test]
 fn sends_large_bodies_whole() {
     let server = Server::new(|_| ok("done"));
     let (result, _) = Fixture::new().share(&format!(

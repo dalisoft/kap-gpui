@@ -7,7 +7,9 @@ use crate::{
     resolve::{self, Resolver},
 };
 use kap_core::{CancelToken, Error, Format, Progress, Result};
-use rquickjs::{CatchResultExt, Context, Ctx, Function, Object, Persistent, Runtime, Value};
+use rquickjs::{
+    CatchResultExt, Context, Ctx, Function, Object, Persistent, Runtime, TypedArray, Value,
+};
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
@@ -305,6 +307,16 @@ fn js_error(error: impl std::fmt::Display) -> Error {
     Error::other(format!("could not start the plugin runtime: {error}"))
 }
 
+/// Native functions that belong to the runtime itself.
+fn add_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rquickjs::Result<()> {
+    // The low byte of every code unit.
+    let latin1 = |ctx: Ctx<'js>, text: String| {
+        let bytes: Vec<u8> = text.encode_utf16().map(|unit| unit as u8).collect();
+        TypedArray::new(ctx, bytes)
+    };
+    natives.set("latin1Encode", Function::new(ctx.clone(), latin1)?)
+}
+
 impl Engine {
     pub fn new(environment: Environment) -> Result<Self> {
         let (sender, events) = mpsc::channel();
@@ -342,6 +354,7 @@ impl Engine {
             .with(
                 |ctx| -> rquickjs::Result<std::result::Result<Entry, String>> {
                     let natives = native::create(&ctx, &state)?;
+                    add_natives(&ctx, &natives)?;
                     let start = || -> rquickjs::Result<Entry> {
                         let bootstrap: Function =
                             native::evaluate(&ctx, js::BOOTSTRAP, "kap:bootstrap")?;
@@ -590,7 +603,7 @@ impl Engine {
             let payload = match payload {
                 Payload::None => Value::new_undefined(ctx),
                 Payload::Text(text) => rquickjs::String::from_str(ctx, &text)?.into_value(),
-                Payload::Bytes(bytes) => rquickjs::TypedArray::new(ctx, bytes)?.into_value(),
+                Payload::Bytes(bytes) => TypedArray::new(ctx, bytes)?.into_value(),
             };
             function.call::<_, ()>((id, kind, payload))
         });
