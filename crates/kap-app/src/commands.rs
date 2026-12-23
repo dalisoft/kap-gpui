@@ -277,13 +277,12 @@ fn service_entries(services: &[RecordService], enabled: &[String]) -> Option<Ent
 }
 
 fn history(cx: &App) -> Vec<PastRecording> {
-    AppState::global(cx).history.read(cx).recordings()
+    AppState::global(cx).history.read(cx).recent(MAX_RECORDINGS)
 }
 
 fn library(recordings: &[PastRecording]) -> Vec<Entry> {
     let recent: Vec<_> = recordings
         .iter()
-        .take(MAX_RECORDINGS)
         .map(|recording| {
             Entry::item(
                 &recording.name,
