@@ -17,7 +17,7 @@ use std::{
 };
 
 /// GStreamer elements beyond the core, and the packages that have them.
-const VIDEO_ELEMENTS: [(&str, &str); 6] = [
+const VIDEO_ELEMENTS: [(&str, &str); 7] = [
     (
         "pipewiresrc",
         "gstreamer1.0-pipewire (Debian, Ubuntu), pipewire-gstreamer (Fedora) or \
@@ -25,6 +25,7 @@ const VIDEO_ELEMENTS: [(&str, &str); 6] = [
     ),
     ("videoconvert", BASE),
     ("videorate", BASE),
+    ("videocrop", GOOD),
     (
         "x264enc",
         "gstreamer1.0-plugins-ugly (Debian, Ubuntu), gstreamer1-plugins-ugly (Fedora) or \
@@ -155,7 +156,7 @@ impl Remote for Portal {
 
 struct PipeWireSource {
     remote: Box<dyn Remote>,
-    /// Even, and the same for every segment, or they could not be joined.
+    /// As the screen reports it. The same for every segment, or they could not be joined.
     size: (u32, u32),
     fps: u32,
     audio_input: Option<String>,
@@ -273,8 +274,7 @@ fn stream_size(remote: &dyn Remote) -> Result<(u32, u32)> {
     String::from_utf8_lossy(&output)
         .lines()
         .find_map(caps_size)
-        .map(|(width, height)| (width & !1, height & !1))
-        .filter(|(width, height)| *width > 0 && *height > 0)
+        .filter(|(width, height)| *width > 1 && *height > 1)
         .ok_or_else(|| Error::other("the shared screen did not report its size"))
 }
 
@@ -326,11 +326,14 @@ fn is_encoded_buffer(line: &str) -> bool {
 
 fn record_args(
     source: Vec<OsString>,
-    (width, height): (u32, u32),
+    (screen_width, screen_height): (u32, u32),
     fps: u32,
     audio_input: Option<&str>,
     output: &Path,
 ) -> Vec<OsString> {
+    // H.264 in I420 needs even sizes. An odd one loses a column or row, which is cheaper than
+    // scaling the whole screen by a pixel and doesn't blur it.
+    let (width, height) = (screen_width & !1, screen_height & !1);
     let mut location = OsString::from("location=");
     location.push(output);
 
@@ -343,6 +346,10 @@ fn record_args(
         "videorate",
         "!",
         &format!("video/x-raw,framerate={fps}/1"),
+        "!",
+        "videocrop",
+        &format!("right={}", screen_width - width),
+        &format!("bottom={}", screen_height - height),
         "!",
         "videoconvert",
         "!",

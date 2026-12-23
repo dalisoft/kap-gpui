@@ -26,6 +26,20 @@ fn records_the_portal_node_at_a_fixed_size() {
 }
 
 #[test]
+fn odd_screen_sizes_are_cropped_to_even_ones() {
+    let args = |size| record_args(source_args(7, 42), size, 60, None, Path::new("s.mp4"));
+    let odd = args((1367, 769));
+    let has = |args: &[OsString], arg: &str| args.iter().any(|candidate| candidate == arg);
+    assert!(has(&odd, "right=1") && has(&odd, "bottom=1"));
+    assert!(
+        odd.iter()
+            .any(|arg| arg.to_string_lossy().contains("width=1366,height=768"))
+    );
+    let even = args((1920, 1080));
+    assert!(has(&even, "right=0") && has(&even, "bottom=0"));
+}
+
+#[test]
 fn reads_the_size_from_caps() {
     let line = "/GstPipeline:pipeline0/GstPipeWireSrc:pipewiresrc0.GstPad:src: caps = \
                 video/x-raw, format=(string)BGRx, width=(int)1367, height=(int)768, \
