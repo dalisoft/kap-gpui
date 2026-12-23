@@ -75,7 +75,12 @@ impl History {
 
     /// Newest first, only files that still exist.
     pub fn recordings(&self) -> Vec<PastRecording> {
-        existing(&self.state.recordings)
+        self.state
+            .recordings
+            .iter()
+            .filter(|recording| recording.file.exists())
+            .cloned()
+            .collect()
     }
 
     /// Left over from a crash, or in progress.
@@ -195,6 +200,8 @@ impl History {
         self.change(|state| {
             state.recordings.insert(0, recording);
             state.active_recording = None;
+            // Only here, so that starting a recording doesn't check every past file.
+            state.recordings.retain(|recording| recording.file.exists());
         })
     }
 
@@ -202,19 +209,10 @@ impl History {
     fn change(&mut self, change: impl FnOnce(&mut State)) -> Result<()> {
         let mut state = self.state.clone();
         change(&mut state);
-        state.recordings = existing(&state.recordings);
         write_json(&self.path, &state)?;
         self.state = state;
         Ok(())
     }
-}
-
-fn existing(recordings: &[PastRecording]) -> Vec<PastRecording> {
-    recordings
-        .iter()
-        .filter(|recording| recording.file.exists())
-        .cloned()
-        .collect()
 }
 
 fn run_ffmpeg(args: &[OsString]) -> Result<()> {
@@ -343,6 +341,14 @@ mod tests {
         assert!(now() - history.recordings()[0].date < 60);
         fs::remove_file(folder.path("b.mp4")).unwrap();
         assert_eq!(names(folder.load()), ["Some name"]);
+        // Starting a recording leaves the past ones alone, so one that comes back is listed again.
+        history = folder.load();
+        history
+            .set_active(active(folder.path("c.mp4"), None))
+            .unwrap();
+        folder.file("b.mp4");
+        assert_eq!(names(folder.load()), ["New name", "Some name"]);
+        fs::remove_file(folder.path("b.mp4")).unwrap();
 
         // A file that does not exist is not added.
         let missing = folder.path("missing.mp4");
