@@ -485,8 +485,9 @@ async fn finish(cx: &mut AsyncApp) {
     });
     let result = cx
         .background_spawn(async move {
-            let recording = lock(&slot).take();
-            recording.map(|recording| recording.stop())
+            // Held while stopping, so quitting waits until the file is complete.
+            let mut slot = lock(&slot);
+            slot.take().map(|recording| recording.stop())
         })
         .await;
     if let Some(hooks) = start_hooks {
