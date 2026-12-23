@@ -221,6 +221,8 @@ mod tests {
 
     #[gpui::test]
     fn turning_off_needs_no_plugin(cx: &mut gpui::TestAppContext) {
+        // Asking for the missing configuration opens Preferences.
+        cx.update(gpui_component::init);
         cx.update(state::init_for_test);
         let service = RecordService {
             plugin: "gone".into(),
