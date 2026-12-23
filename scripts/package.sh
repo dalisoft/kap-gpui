@@ -59,7 +59,7 @@ Package: kap
 Version: ${version/-/\~}
 Architecture: $([ "$arch" = aarch64 ] && echo arm64 || echo amd64)
 Maintainer: Wulkano <hello@wulkano.com>
-Depends: libc6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libvulkan1, libasound2 | libasound2t64
+Depends: libc6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libvulkan1, libxcb-shm0, libasound2 | libasound2t64
 Recommends: pulseaudio-utils, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-ugly
 Section: video
 Priority: optional
