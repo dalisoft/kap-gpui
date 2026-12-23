@@ -441,6 +441,8 @@ fn extract(data: &[u8], target: &Path, unpacked: &std::sync::atomic::AtomicU64) 
     fs::create_dir_all(target)?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data));
     let mut count = 0;
+    // So that a folder of many files is made only once.
+    let mut made = HashSet::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let kind = entry.header().entry_type();
@@ -478,8 +480,11 @@ fn extract(data: &[u8], target: &Path, unpacked: &std::sync::atomic::AtomicU64) 
         if count > MAX_FILES || unpacked.fetch_add(size, Ordering::Relaxed) + size > MAX_UNPACKED {
             return Err(Error::other("the package is too large"));
         }
-        if let Some(parent) = output.parent() {
+        if let Some(parent) = output.parent()
+            && !made.contains(parent)
+        {
             fs::create_dir_all(parent)?;
+            made.insert(parent.to_owned());
         }
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
