@@ -480,26 +480,40 @@ struct DesktopSource {
 }
 
 impl DesktopSource {
-    fn start(&self, output: &Path) -> Result<CaptureChild> {
+    fn start(&self, grabber: Grabber, output: &Path) -> Result<CaptureChild> {
         CaptureChild::start(Spec::ffmpeg(
             &self.ffmpeg,
-            grab_args(self.grabber, self.region, &self.options, output),
+            grab_args(grabber, self.region, &self.options, output),
         ))
     }
 }
 
 impl Source for DesktopSource {
     fn start_segment(&mut self, output: &Path) -> Result<CaptureChild> {
-        if self.grabber != Grabber::Gdi {
-            match self.start(output) {
-                Ok(child) => return Ok(child),
-                // For example in remote sessions, or when too many programs duplicate already.
-                Err(error) => log::warn!("Desktop Duplication failed, using GDI: {error}"),
-            }
-            self.grabber = Grabber::Gdi;
-        }
-        self.start(output)
+        let mut grabber = self.grabber;
+        let child = with_fallback(&mut grabber, |grabber| self.start(grabber, output));
+        self.grabber = grabber;
+        child
     }
+}
+
+/// Tries `grabber`, then GDI. GDI is kept only once it worked: if it fails too, the cause was
+/// probably something else, like an unplugged microphone, and the rest of the recording should
+/// not be left with the slower grabber.
+fn with_fallback<T>(
+    grabber: &mut Grabber,
+    mut start: impl FnMut(Grabber) -> Result<T>,
+) -> Result<T> {
+    if *grabber != Grabber::Gdi {
+        match start(*grabber) {
+            Ok(started) => return Ok(started),
+            // For example in remote sessions, or when too many programs duplicate already.
+            Err(error) => log::warn!("Desktop Duplication failed, trying GDI: {error}"),
+        }
+    }
+    let started = start(Grabber::Gdi)?;
+    *grabber = Grabber::Gdi;
+    Ok(started)
 }
 
 pub fn start(options: CaptureOptions) -> Result<Box<dyn Recording>> {
@@ -664,6 +678,28 @@ mod tests {
         ] {
             assert!(has(&args, pair), "{pair:?}");
         }
+    }
+
+    #[test]
+    fn gdi_is_kept_only_once_it_worked() {
+        let duplication = Grabber::Duplication {
+            output: 0,
+            x: 0,
+            y: 0,
+        };
+        let mut grabber = duplication;
+        let failed = || Error::other("failed");
+
+        let none: Result<()> = with_fallback(&mut grabber, |_| Err(failed()));
+        assert!(none.is_err());
+        assert_eq!(grabber, duplication);
+
+        let used = with_fallback(&mut grabber, |tried| match tried {
+            Grabber::Gdi => Ok(tried),
+            _ => Err(failed()),
+        });
+        assert_eq!(used.unwrap(), Grabber::Gdi);
+        assert_eq!(grabber, Grabber::Gdi);
     }
 
     #[test]
