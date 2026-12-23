@@ -1,13 +1,24 @@
 //! A small message window, because Kap usually has no window a native sheet could belong to.
+use crate::ui::{
+    icons::app_icon,
+    style::{Palette, palette},
+};
 use gpui::{
-    App, Bounds, Context, FocusHandle, KeyDownEvent, SharedString, Task, TitlebarOptions, Window,
-    WindowBounds, WindowKind, WindowOptions, div, prelude::*, px, size,
+    App, Bounds, Context, FocusHandle, FontWeight, IndentAdjustment, KeyDownEvent, LineFragment,
+    Role, SharedString, Task, TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions,
+    div, font, img, prelude::*, px, size,
 };
-use gpui_component::{
-    ActiveTheme as _, Root,
-    button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
-};
+use gpui_component::Root;
+
+/// The original's smallest window, the title bar of macOS included.
+const WIDTH: f32 = 420.;
+const MIN_HEIGHT: f32 = 122.;
+/// The icon with its padding.
+const ICON_COLUMN: f32 = 106.;
+/// What is left for the text.
+const TEXT_WIDTH: f32 = WIDTH - ICON_COLUMN - 24.;
+const DETAIL_LINE: f32 = 13.5;
+const TITLE_LINE: f32 = 15.;
 
 struct Dialog {
     title: SharedString,
@@ -23,12 +34,101 @@ impl Dialog {
         let _ = self.answer.try_send(index);
         window.remove_window();
     }
+
+    fn button(
+        &self,
+        index: usize,
+        label: SharedString,
+        colors: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let default = index + 1 == self.buttons.len();
+        let (kap, dark) = (colors.kap, colors.dark);
+        let bright = gpui::white().opacity(0.2);
+        div()
+            .id(index)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .flex_shrink_0()
+            .px(px(20.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .text_size(px(12.5))
+            .line_height(px(15.))
+            .text_color(colors.title)
+            .whitespace_nowrap()
+            .map(|button| {
+                if dark {
+                    button
+                        .bg(if default {
+                            bright
+                        } else {
+                            gpui::white().opacity(0.1)
+                        })
+                        .active(move |style| style.bg(bright))
+                } else {
+                    button
+                        .bg(gpui::rgb(0xefefef))
+                        .border_1()
+                        .border_color(if default {
+                            kap.into()
+                        } else {
+                            gpui::black().opacity(0.2)
+                        })
+                        .shadow(vec![gpui::BoxShadow {
+                            color: gpui::black().opacity(0.05),
+                            offset: gpui::point(px(0.), px(1.)),
+                            blur_radius: px(0.),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
+                        .active(move |style| style.border_color(kap))
+                }
+            })
+            .child(label)
+            .on_click(cx.listener(move |this, _, window, _| this.answer(index, window)))
+    }
 }
 
 impl Render for Dialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let last = self.buttons.len() - 1;
-        v_flex()
+        let colors = palette(cx);
+        let last = self.buttons.len().saturating_sub(1);
+        let buttons: Vec<_> = self
+            .buttons
+            .clone()
+            .into_iter()
+            .enumerate()
+            .map(|(index, label)| self.button(index, label, &colors, cx))
+            .collect();
+        let body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .pt(px(24.))
+            .pr(px(24.))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .line_height(px(TITLE_LINE))
+                    .font_weight(FontWeight::BOLD)
+                    .child(self.title.clone()),
+            )
+            .child(
+                div()
+                    .id("detail")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .mt(px(8.))
+                    .text_size(px(11.25))
+                    .line_height(px(DETAIL_LINE))
+                    .child(self.detail.clone()),
+            );
+        div()
+            .flex()
+            .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, _| {
                 match event.keystroke.key.as_str() {
@@ -37,41 +137,49 @@ impl Render for Dialog {
                     _ => {}
                 }
             }))
-            .size_full()
-            .gap_2()
-            .px_5()
-            .pt(px(36.))
-            .pb_4()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .bg(colors.dialog_background)
+            .text_color(colors.title)
             .child(
                 div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(self.title.clone()),
+                    .flex_shrink_0()
+                    .p(px(24.))
+                    .child(img(app_icon()).size(px(58.))),
             )
             .child(
                 div()
-                    .id("detail")
+                    .flex()
+                    .flex_col()
                     .flex_1()
-                    .overflow_y_scroll()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(self.detail.clone()),
-            )
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .children(self.buttons.iter().enumerate().map(|(index, label)| {
-                        Button::new(index)
-                            .label(label.clone())
-                            .when(index == last, |button| button.primary())
-                            .on_click(cx.listener(move |this, _, window, _| {
-                                this.answer(index, window);
-                            }))
-                    })),
+                    .min_w_0()
+                    .child(body)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .justify_end()
+                            .gap(px(16.))
+                            .pt(px(16.))
+                            .pr(px(24.))
+                            .pb(px(16.))
+                            .children(buttons),
+                    ),
             )
     }
+}
+
+/// How many lines `text` takes in the dialog.
+fn lines(text: &str, size: f32, cx: &App) -> usize {
+    let mut wrapper = cx
+        .text_system()
+        .line_wrapper(font(".SystemUIFont"), px(size));
+    text.lines()
+        .map(|line| {
+            let fragments = [LineFragment::text(line)];
+            1 + wrapper
+                .wrap_line(&fragments, px(TEXT_WIDTH), IndentAdjustment::NoIndent)
+                .count()
+        })
+        .sum()
 }
 
 /// Shows a question. The last button is the default; closing the window answers `None`.
@@ -84,18 +192,18 @@ pub fn ask(
     let (title, detail) = (title.into(), detail.into());
     let (answer, answered) = async_channel::bounded(1);
     // Grows with the text up to a point, after which it scrolls.
-    let lines: usize = detail.lines().map(|line| 1 + line.len() / 62).sum();
-    let bounds = Bounds::centered(
-        None,
-        size(px(460.), px(130. + 20. * lines.min(12) as f32)),
-        cx,
-    );
+    let title_height = TITLE_LINE * lines(&title, 12.5, cx) as f32;
+    let detail_height = (DETAIL_LINE * lines(&detail, 11.25, cx) as f32).min(400.);
+    // Padding above, between and around the buttons, which are 25 high.
+    let height = (24. + title_height + 8. + detail_height + 16. + 25. + 16.).max(MIN_HEIGHT);
+    let bounds = Bounds::centered(None, size(px(WIDTH), px(height)), cx);
     let buttons = buttons.iter().map(|label| (*label).into()).collect();
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some("Kap".into()),
-            appears_transparent: cfg!(target_os = "macos"),
+            // The original's title bar is empty, but others name the window after it.
+            title: Some(if cfg!(target_os = "macos") { "" } else { "Kap" }.into()),
+            appears_transparent: false,
             traffic_light_position: None,
         }),
         // Above the editor, but not above system dialogs.
