@@ -12,7 +12,10 @@ use ashpd::desktop::{
 use kap_core::{Error, Result};
 use std::{
     ffi::OsString,
-    os::fd::{AsRawFd, OwnedFd, RawFd},
+    os::{
+        fd::{AsRawFd, OwnedFd, RawFd},
+        unix::ffi::{OsStrExt, OsStringExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -334,9 +337,6 @@ fn record_args(
     // H.264 in I420 needs even sizes. An odd one loses a column or row, which is cheaper than
     // scaling the whole screen by a pixel and doesn't blur it.
     let (width, height) = (screen_width & !1, screen_height & !1);
-    let mut location = OsString::from("location=");
-    location.push(output);
-
     let mut args = child::args(["-e", "-v"]);
     args.extend(source);
     args.extend(child::args([
@@ -384,7 +384,7 @@ fn record_args(
         "!",
         "filesink",
     ]));
-    args.push(location);
+    args.push(location_property(output));
     if let Some(device) = audio_input {
         args.extend(child::args([
             "pulsesrc",
@@ -411,6 +411,21 @@ fn record_args(
         ]));
     }
     args
+}
+
+/// `location=` for `filesink`. gst-launch parses its arguments as one pipeline description, in
+/// which a backslash escapes the next character. Inside double quotes everything else, spaces
+/// included, is taken as it is.
+fn location_property(path: &Path) -> OsString {
+    let mut property = b"location=\"".to_vec();
+    for &byte in path.as_os_str().as_bytes() {
+        if matches!(byte, b'\\' | b'"') {
+            property.push(b'\\');
+        }
+        property.push(byte);
+    }
+    property.push(b'"');
+    OsString::from_vec(property)
 }
 
 #[cfg(test)]

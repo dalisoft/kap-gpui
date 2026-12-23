@@ -12,7 +12,7 @@ fn records_the_portal_node_at_a_fixed_size() {
     let has = |arg: &str| args.iter().any(|candidate| candidate == arg);
     assert!(has("-e") && has("fd=7") && has("path=42"));
     assert!(has("video/x-raw,framerate=60/1"));
-    assert!(has("location=/a b/s.mp4"));
+    assert!(has(r#"location="/a b/s.mp4""#));
     assert!(!has("pulsesrc"));
     let args = record_args(
         source_args(7, 42),
@@ -37,6 +37,16 @@ fn odd_screen_sizes_are_cropped_to_even_ones() {
     );
     let even = args((1920, 1080));
     assert!(has(&even, "right=0") && has(&even, "bottom=0"));
+}
+
+#[test]
+fn location_escapes_only_backslashes_and_quotes() {
+    let property = |path| location_property(Path::new(path));
+    assert_eq!(
+        property(r#"/a b/c\d/"e" ! f/é 画.mp4"#),
+        r#"location="/a b/c\\d/\"e\" ! f/é 画.mp4""#
+    );
+    assert_eq!(property(r#"\"\\.mp4"#), r#"location="\\\"\\\\.mp4""#);
 }
 
 #[test]
@@ -340,6 +350,32 @@ mod live {
         // Noise needs far more than the encoder's default 2 Mbit/s, so nothing limits it.
         let bits = std::fs::metadata(&output).unwrap().len() as f64 * 8.0;
         assert!(bits / probe.duration > 20e6, "{}", bits / probe.duration);
+    }
+
+    #[test]
+    #[ignore = "needs GStreamer"]
+    fn wayland_pipeline_writes_to_paths_that_need_escaping() {
+        let dir = tempfile::tempdir().unwrap();
+        // Segments are recorded next to the output, so GStreamer gets these names too.
+        let folder = dir.path().join(r#"a b  c\d\\e\ "f" \"g 'h' ! i=é 画"#);
+        std::fs::create_dir(&folder).unwrap();
+        let mut options = options(&dir);
+        options.output = folder.join(r#"j "k" \l.mp4"#);
+        let expected = options.output.clone();
+        let remote = Box::new(TestPattern(
+            "pattern=ball ! video/x-raw,format=BGRx,width=640,height=480,framerate=30/1",
+        ));
+        let mut recording = record(remote, options, &ffmpeg()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        recording.pause().unwrap();
+        recording.resume().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let output = recording.stop().unwrap();
+        assert_eq!(output, expected);
+        assert_eq!(probe(&output).size, "640x480");
+        // Nothing was written under a name that lost or gained a character.
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
