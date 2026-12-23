@@ -10,7 +10,7 @@ use sha2::Digest;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Write,
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -23,8 +23,12 @@ pub const REGISTRY: &str = "https://registry.npmjs.org";
 const PARALLEL: usize = 8;
 const MAX_JSON: usize = 64 << 20;
 const MAX_TARBALL: usize = 256 << 20;
-const MAX_UNPACKED: u64 = 1 << 30;
-const MAX_FILES: usize = 100_000;
+const UNPACK_LIMITS: Limits = Limits {
+    bytes: 1 << 30,
+    entries: 100_000,
+};
+/// No system accepts longer paths.
+const MAX_PATH: usize = 4096;
 const MAX_PACKAGES: usize = 2_000;
 
 /// Whether a name is safe in paths and URLs.
@@ -44,6 +48,32 @@ pub fn is_valid_name(name: &str) -> bool {
                 .is_some_and(|(scope, name)| part(scope) && part(name)),
             None => part(name),
         }
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Decompressed, for the whole install. Headers and padding count too.
+    bytes: u64,
+    /// Entries of any kind and the folders they imply, per package.
+    entries: usize,
+}
+
+/// Fails as soon as more than `limit` bytes came out, before the tar reader can collect them.
+struct Capped<'a, R> {
+    inner: R,
+    total: &'a AtomicU64,
+    limit: u64,
+}
+
+impl<R: Read> Read for Capped<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        let total = self.total.fetch_add(read as u64, Ordering::Relaxed) + read as u64;
+        if total > self.limit {
+            return Err(io::Error::other("the package is too large"));
+        }
+        Ok(read)
+    }
 }
 
 pub struct Registry {
@@ -288,7 +318,7 @@ impl Registry {
         }
         let data = http::fetch(url, "*/*", MAX_TARBALL, cancel)?;
         verify(&data, dist)?;
-        extract(&data, &root.join(&package.path), unpacked)
+        extract(&data, &root.join(&package.path), unpacked, UNPACK_LIMITS)
     }
 }
 
@@ -477,20 +507,33 @@ fn verify(data: &[u8], dist: &Value) -> Result<()> {
 
 /// Unpacks a tarball without its top folder. Only plain files and folders are created, so nothing
 /// can point outside `target`.
-fn extract(data: &[u8], target: &Path, unpacked: &AtomicU64) -> Result<()> {
+fn extract(data: &[u8], target: &Path, unpacked: &AtomicU64, limits: Limits) -> Result<()> {
+    let too_large = || Error::other("the package is too large");
     fs::create_dir_all(target)?;
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data));
-    let mut count = 0;
+    let mut archive = tar::Archive::new(Capped {
+        inner: flate2::read::GzDecoder::new(data),
+        total: unpacked,
+        limit: limits.bytes,
+    });
+    let (mut count, mut empty) = (0, true);
     // So that a folder of many files is made only once.
     let mut made = HashSet::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let kind = entry.header().entry_type();
+        count += 1;
+        if count > limits.entries {
+            return Err(too_large());
+        }
         if !kind.is_file() && !kind.is_dir() {
             // Links, devices and metadata. npm ignores them too.
             continue;
         }
-        let path = entry.path()?.into_owned();
+        let path = entry.path()?;
+        if path.as_os_str().len() > MAX_PATH {
+            return Err(Error::other("the package has a path that is too long"));
+        }
+        let path = path.into_owned();
         let mut parts = Vec::new();
         for part in path.components() {
             match part {
@@ -511,21 +554,35 @@ fn extract(data: &[u8], target: &Path, unpacked: &AtomicU64) -> Result<()> {
             continue;
         }
         let output = target.join(relative);
+        let folder = if kind.is_dir() {
+            Some(output.as_path())
+        } else {
+            output.parent()
+        };
+        if let Some(folder) = folder
+            && !made.contains(folder)
+        {
+            // The folders on the way that the archive doesn't list count too.
+            count += folder
+                .ancestors()
+                .take_while(|path| *path != target && !made.contains(*path))
+                .skip(usize::from(kind.is_dir()))
+                .count();
+            if count > limits.entries {
+                return Err(too_large());
+            }
+            fs::create_dir_all(folder)?;
+            let new: Vec<PathBuf> = folder
+                .ancestors()
+                .take_while(|path| *path != target && !made.contains(*path))
+                .map(Path::to_owned)
+                .collect();
+            made.extend(new);
+        }
         if kind.is_dir() {
-            fs::create_dir_all(output)?;
             continue;
         }
-        count += 1;
-        let size = entry.size();
-        if count > MAX_FILES || unpacked.fetch_add(size, Ordering::Relaxed) + size > MAX_UNPACKED {
-            return Err(Error::other("the package is too large"));
-        }
-        if let Some(parent) = output.parent()
-            && !made.contains(parent)
-        {
-            fs::create_dir_all(parent)?;
-            made.insert(parent.to_owned());
-        }
+        empty = false;
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -538,7 +595,7 @@ fn extract(data: &[u8], target: &Path, unpacked: &AtomicU64) -> Result<()> {
         std::io::copy(&mut entry, &mut file)?;
         file.flush()?;
     }
-    if count == 0 {
+    if empty {
         return Err(Error::other("the package is empty"));
     }
     Ok(())
@@ -690,7 +747,8 @@ mod tests {
         let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut builder = tar::Builder::new(gzip);
         for (path, kind, content) in entries {
-            let mut header = tar::Header::new_old();
+            // Long names are only read from GNU and ustar headers.
+            let mut header = tar::Header::new_gnu();
             header.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
             header.set_entry_type(*kind);
             header.set_mode(0o777);
@@ -714,7 +772,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target");
         let run = |entries: &[(&str, tar::EntryType, &str)]| {
-            extract(&tarball(entries), &target, &Default::default())
+            extract(
+                &tarball(entries),
+                &target,
+                &Default::default(),
+                UNPACK_LIMITS,
+            )
         };
         run(&[
             ("package/lib/a.js", Regular, "1"),
@@ -727,5 +790,69 @@ mod tests {
         assert!(run(&[("package/../../evil.js", Regular, "x")]).is_err());
         assert!(run(&[("/abs.js", Regular, "x")]).is_err());
         assert!(!dir.path().join("evil.js").exists());
+    }
+
+    const LOW: Limits = Limits {
+        bytes: 16 << 10,
+        entries: 8,
+    };
+
+    /// Unpacks with low limits and returns why it stopped.
+    fn refused(entries: &[(&str, tar::EntryType, &str)]) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        extract(&tarball(entries), dir.path(), &Default::default(), LOW)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn caps_decompressed_bytes() {
+        use tar::EntryType::{Char, GNULongLink, GNULongName, Regular, XGlobalHeader, XHeader};
+        let big = "a".repeat(64 << 10);
+        let file = ("package/a", Regular, "1");
+        // Kinds that the reader collects, ones that are skipped, and plain contents.
+        for kind in [
+            GNULongName,
+            GNULongLink,
+            XHeader,
+            XGlobalHeader,
+            Char,
+            Regular,
+        ] {
+            let error = refused(&[("package/big", kind, &big), file]);
+            assert!(error.contains("too large"), "{kind:?}: {error}");
+        }
+        // Only headers and padding: 6 * 1 KiB per tarball, and the limit is for all of them.
+        let entries: Vec<_> = (0..6).map(|_| file).collect();
+        let total = AtomicU64::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let run = || extract(&tarball(&entries), dir.path(), &total, LOW);
+        run().unwrap();
+        run().unwrap();
+        let error = run().unwrap_err().to_string();
+        assert!(error.contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn counts_every_entry_and_folder() {
+        use tar::EntryType::{Directory, Regular, Symlink};
+        let file = ("package/a", Regular, "1");
+        for kind in [Directory, Symlink, Regular] {
+            let link = if kind.is_symlink() { "a" } else { "" };
+            let mut entries = vec![("package/x", kind, link); LOW.entries];
+            entries.push(file);
+            let error = refused(&entries);
+            assert!(error.contains("too large"), "{kind:?}: {error}");
+        }
+        // Folders that are only implied.
+        let error = refused(&[("package/1/2/3/4/5/6/7/8/a", Regular, "1")]);
+        assert!(error.contains("too large"), "{error}");
+        let dir = tempfile::tempdir().unwrap();
+        let fits = tarball(&[
+            ("package/1/2/3/4/a", Regular, "1"),
+            ("package/1/2/3/4/b", Regular, "1"),
+            ("package/1/2", Directory, ""),
+        ]);
+        extract(&fits, dir.path(), &Default::default(), LOW).unwrap();
     }
 }
