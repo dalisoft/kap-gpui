@@ -147,7 +147,10 @@ jobs:
       - checkout
       - halt-without-release
       - set-up:
-          packages: brew install cmake ninja pkgconf nasm
+          packages: |
+            # Homebrew otherwise also upgrades unrelated programs, which can fail.
+            export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+            brew install cmake ninja pkgconf nasm
           arches: aarch64 x86_64
       - check
       - package: { targets: aarch64-apple-darwin x86_64-apple-darwin }
