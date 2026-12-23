@@ -24,6 +24,11 @@ serde_json = "1"
 tempfile = "3"
 log = "0.4"
 
+# Backtraces keep file and line numbers. To inspect variables in a debugger, build with
+# CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 1
 
