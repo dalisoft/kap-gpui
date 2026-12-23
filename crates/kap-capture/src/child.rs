@@ -88,6 +88,10 @@ pub(crate) fn ffmpeg_output_args(fps: u32, audio: bool, output: &Path) -> Vec<Os
             // Fills the time before the microphone delivers, and any gaps, with silence.
             "-af",
             "aresample=async=1:min_hard_comp=0.3:first_pts=0",
+            // Also for microphones with one channel: ffmpeg 9.1's AAC encoder can loop forever on
+            // mono at 192 kbit/s when a sound follows silence.
+            "-ac",
+            "2",
             "-c:a",
             "aac",
             "-b:a",
@@ -645,6 +649,8 @@ mod tests {
         assert_eq!(silent.last().unwrap(), "out.mp4");
         let audio = ffmpeg_output_args(60, true, Path::new("out.mp4"));
         assert!(audio.windows(2).any(|pair| pair == ["-map", "1:a:0"]));
+        // Mono at this bitrate can hang ffmpeg's AAC encoder.
+        assert!(audio.windows(2).any(|pair| pair == ["-ac", "2"]));
     }
 
     #[test]
