@@ -114,7 +114,9 @@ case "$os" in
     ffmpeg_options=(--enable-cross-compile --target-os=darwin "--arch=$clang_arch" "--cc=$cc"
       --install-name-dir=@loader_path --extra-ldflags=-Wl,-dead_strip
       --enable-videotoolbox --enable-audiotoolbox --enable-avfoundation --enable-coreimage
-      --enable-appkit --enable-securetransport --enable-iconv)
+      --enable-appkit --enable-securetransport
+      # Without autodetection, FFmpeg looks for it in the C library only.
+      --enable-iconv --extra-libs=-liconv)
     ;;
   linux)
     vpx_target=$([ "$arch" = aarch64 ] && echo arm64 || echo x86_64)-linux-gcc
