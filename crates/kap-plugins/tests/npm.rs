@@ -90,7 +90,11 @@ fn registry(packages: Arc<Mutex<Vec<Package>>>) -> Server {
                 let (name, version) = (&p.manifest["name"], &p.manifest["version"]);
                 path == format!("{}/{}", name.as_str().unwrap(), version.as_str().unwrap())
             });
-            return ok(found.unwrap().tarball.clone());
+            let found = found.unwrap();
+            if found.manifest.get("stalls").is_some() {
+                return (1, "", vec![], vec![]);
+            }
+            return ok(found.tarball.clone());
         }
         let name = path.strip_suffix("/latest").unwrap_or(&path);
         let versions: Vec<_> = packages
@@ -231,6 +235,33 @@ fn installs_updates_and_removes() {
         assert_eq!(request.headers["user-agent"], "npm-client");
         assert!(!request.headers.contains_key("cookie"));
     }
+}
+
+/// Tarballs download while the tree resolves, so a failure to resolve has to stop them.
+#[test]
+fn stops_downloads_when_a_dependency_is_missing() {
+    let packages = Arc::new(Mutex::new(vec![
+        package(
+            json!({"name": "slow", "version": "1.0.0", "stalls": true}),
+            "",
+        ),
+        package(
+            json!({"name": "c", "version": "1.0.0", "dependencies": {"nowhere": "1"}}),
+            "",
+        ),
+        plugin("1.0.0", json!({"dependencies": {"slow": "1", "c": "1"}})),
+    ]));
+    let server = registry(packages);
+    let fixture = Fixture::with_registry(&server.url);
+    let start = std::time::Instant::now();
+    let error = fixture
+        .plugins
+        .install("kap-local")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("nowhere"), "{error}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    assert!(fixture.plugins.installed().is_empty());
 }
 
 /// Downloads real plugins and loads them. Runs their module code and install hooks, but none

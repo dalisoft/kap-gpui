@@ -14,7 +14,8 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
 };
 
@@ -128,35 +129,72 @@ impl Registry {
         Ok(document)
     }
 
-    /// Downloads a package and its dependencies into `root/node_modules`.
+    /// Downloads a package and its dependencies into `root/node_modules`. Tarballs download
+    /// while the rest of the tree resolves.
     pub fn install(&self, manifest: Value, root: &Path) -> Result<()> {
-        let tree = self.resolve(manifest)?;
-        let unpacked = std::sync::atomic::AtomicU64::new(0);
-        let results = parallel(&tree, |package| {
-            self.unpack(package, root, &unpacked)
-                .map_err(|error| Error::other(format!("{}: {error}", package.name)))
-        });
-        for (package, result) in tree.iter().zip(results) {
-            match result {
-                Err(error) if package.optional => {
-                    log::warn!("skipping an optional dependency: {error}");
-                    let _ = fs::remove_dir_all(root.join(&package.path));
+        let unpacked = AtomicU64::new(0);
+        // Stops the downloads when the tree can't be resolved.
+        let abort = CancelToken::new();
+        let (queue, packages) = mpsc::channel::<(usize, Arc<Placed>)>();
+        let packages = Mutex::new(packages);
+        let results = Mutex::new(Vec::new());
+        let tree = std::thread::scope(|scope| {
+            for _ in 0..PARALLEL {
+                scope.spawn(|| {
+                    loop {
+                        // The lock is released before the work starts.
+                        let next = packages.lock().unwrap().recv();
+                        let Ok((index, package)) = next else {
+                            break;
+                        };
+                        if !abort.is_canceled() {
+                            let result = self.unpack(&package, root, &unpacked, &abort);
+                            results.lock().unwrap().push((index, result));
+                        }
+                    }
+                });
+            }
+            // Dropped when this returns or panics, which ends the threads.
+            let queue = queue;
+            let tree = self.resolve(manifest, |index, package| {
+                let _ = queue.send((index, package.clone()));
+            });
+            if tree.is_err() {
+                abort.cancel();
+            }
+            tree
+        })?;
+        let mut results = results.into_inner().unwrap();
+        results.sort_unstable_by_key(|(index, _)| *index);
+        for (index, result) in results {
+            if let Err(error) = result {
+                let package = &tree[index];
+                let error = Error::other(format!("{}: {error}", package.name));
+                if !package.optional {
+                    return Err(error);
                 }
-                result => result?,
+                log::warn!("skipping an optional dependency: {error}");
+                let _ = fs::remove_dir_all(root.join(&package.path));
             }
         }
         Ok(())
     }
 
     /// Lays packages out as npm does: at the top, or below their dependent when versions conflict.
-    fn resolve(&self, manifest: Value) -> Result<Vec<Placed>> {
+    /// `found` gets every package as soon as its place is known.
+    fn resolve(
+        &self,
+        manifest: Value,
+        found: impl Fn(usize, &Arc<Placed>),
+    ) -> Result<Vec<Arc<Placed>>> {
         let name = manifest["name"].as_str().unwrap_or_default().to_owned();
-        let mut tree = vec![Placed {
+        let mut tree = vec![Arc::new(Placed {
             path: Path::new("node_modules").join(&name),
             name,
             manifest,
             optional: false,
-        }];
+        })];
+        found(0, &tree[0]);
         let mut versions: HashMap<PathBuf, String> = HashMap::new();
         versions.insert(tree[0].path.clone(), text(&tree[0].manifest, "version"));
         let mut layer = 0..1;
@@ -218,15 +256,16 @@ impl Registry {
                     alias
                 };
                 versions.insert(path.clone(), text(&manifest, "version"));
-                tree.push(Placed {
+                tree.push(Arc::new(Placed {
                     path,
                     name: dependency.package.clone(),
                     manifest,
                     optional,
-                });
+                }));
                 if tree.len() > MAX_PACKAGES {
                     return Err(Error::other("the plugin has too many dependencies"));
                 }
+                found(tree.len() - 1, &tree[tree.len() - 1]);
             }
             layer = start..tree.len();
         }
@@ -237,7 +276,8 @@ impl Registry {
         &self,
         package: &Placed,
         root: &Path,
-        unpacked: &std::sync::atomic::AtomicU64,
+        unpacked: &AtomicU64,
+        cancel: &CancelToken,
     ) -> Result<()> {
         let dist = &package.manifest["dist"];
         let url = dist["tarball"]
@@ -246,7 +286,7 @@ impl Registry {
         if !url.starts_with("https://") && !url.starts_with(&format!("{}/", self.base)) {
             return Err(Error::other("the download address is not secure"));
         }
-        let data = http::fetch(url, "*/*", MAX_TARBALL, &self.cancel)?;
+        let data = http::fetch(url, "*/*", MAX_TARBALL, cancel)?;
         verify(&data, dist)?;
         extract(&data, &root.join(&package.path), unpacked)
     }
@@ -437,7 +477,7 @@ fn verify(data: &[u8], dist: &Value) -> Result<()> {
 
 /// Unpacks a tarball without its top folder. Only plain files and folders are created, so nothing
 /// can point outside `target`.
-fn extract(data: &[u8], target: &Path, unpacked: &std::sync::atomic::AtomicU64) -> Result<()> {
+fn extract(data: &[u8], target: &Path, unpacked: &AtomicU64) -> Result<()> {
     fs::create_dir_all(target)?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data));
     let mut count = 0;
