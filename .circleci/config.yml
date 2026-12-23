@@ -87,6 +87,8 @@ commands:
             if [ -s next-version ]; then scripts/set-version.sh "$(cat next-version)"; fi
             # It helps repeated builds of the same files only, and takes much space in the cache.
             echo 'export CARGO_INCREMENTAL=0' >>"$BASH_ENV"
+            # Nobody debugs the tests here. Without this data they compile faster and the cache is smaller.
+            echo 'export CARGO_PROFILE_DEV_DEBUG=0' >>"$BASH_ENV"
   set-up:
     description: Installs Rust, sets the version and gets ffmpeg and gifsicle
     parameters:
@@ -155,7 +157,7 @@ commands:
     steps:
       - restore_cache:
           name: Restore the compiled code
-          keys: ['check-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}']
+          keys: ['check-v2-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}']
       - when:
           condition: << parameters.lint >>
           steps:
@@ -171,7 +173,7 @@ commands:
                 no_output_timeout: 30m
                 command: cargo test --workspace --locked --no-run
       - save_cache:
-          key: 'check-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}'
+          key: 'check-v2-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}'
           paths: [~/.cargo/registry/cache, ~/.cargo/registry/index, ~/.cargo/git/db, target/debug]
       - when:
           condition: << parameters.test >>
