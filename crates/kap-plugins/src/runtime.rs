@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -29,6 +29,8 @@ const POLL: Duration = Duration::from_millis(20);
 /// Far above what a plugin with many dependencies needs, but keeps a runaway one from taking all
 /// memory. Counts the JavaScript heap, not file and network data still owned by Rust.
 const MEMORY_LIMIT: usize = 2048 * 1024 * 1024;
+/// Output of one stream of a child process that may wait for the plugin.
+const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 pub enum Payload {
     None,
@@ -49,15 +51,75 @@ pub enum Event {
     Wake,
 }
 
+/// Output of child processes that the plugin has not taken yet. A full stream blocks the thread that
+/// reads it, and through the pipe the child, as in Node.
+#[derive(Default)]
+struct Outputs {
+    waiting: Mutex<Waiting>,
+    taken: Condvar,
+}
+
+#[derive(Default)]
+struct Waiting {
+    /// Bytes by operation and stream.
+    bytes: HashMap<(u32, &'static str), usize>,
+    ended: bool,
+}
+
+/// The event kinds of child output.
+fn output_stream(kind: &str) -> Option<&'static str> {
+    ["stdout", "stderr"].into_iter().find(|name| *name == kind)
+}
+
+impl Outputs {
+    /// Waits for room. One part always fits, so a large one can't wait forever.
+    fn add(&self, id: u32, stream: &'static str, size: usize) {
+        let key = (id, stream);
+        let mut waiting = self
+            .taken
+            .wait_while(self.waiting.lock().unwrap(), |waiting| {
+                !waiting.ended && waiting.bytes.get(&key).is_some_and(|b| *b >= OUTPUT_LIMIT)
+            })
+            .unwrap();
+        if !waiting.ended {
+            *waiting.bytes.entry(key).or_default() += size;
+        }
+    }
+
+    fn take(&self, id: u32, stream: &'static str, size: usize) {
+        let mut waiting = self.waiting.lock().unwrap();
+        if let Some(bytes) = waiting.bytes.get_mut(&(id, stream)) {
+            *bytes = bytes.saturating_sub(size);
+            if *bytes == 0 {
+                waiting.bytes.remove(&(id, stream));
+            }
+            self.taken.notify_all();
+        }
+    }
+
+    /// Nobody takes anything anymore: lets children that are still running go on.
+    fn end(&self) {
+        let mut waiting = self.waiting.lock().unwrap();
+        waiting.ended = true;
+        waiting.bytes.clear();
+        self.taken.notify_all();
+    }
+}
+
 /// Sends events of one operation from any thread.
 #[derive(Clone)]
 pub struct Emitter {
     pub id: u32,
     sender: mpsc::Sender<Event>,
+    outputs: Arc<Outputs>,
 }
 
 impl Emitter {
+    /// Blocks for output of a child process while the plugin is far behind.
     pub fn send(&self, kind: &'static str, payload: Payload) {
+        if let (Some(stream), Payload::Bytes(bytes)) = (output_stream(kind), &payload) {
+            self.outputs.add(self.id, stream, bytes.len());
+        }
         // Fails when the plugin already ended, which needs no handling.
         let _ = self.sender.send(Event::Js {
             id: self.id,
@@ -140,6 +202,7 @@ struct Outcome {
 pub struct State {
     pub environment: Environment,
     sender: mpsc::Sender<Event>,
+    outputs: Arc<Outputs>,
     next_id: Cell<u32>,
     pub started: Instant,
     outcome: RefCell<Option<Outcome>>,
@@ -161,6 +224,7 @@ impl State {
         Emitter {
             id: self.next_id(),
             sender: self.sender.clone(),
+            outputs: self.outputs.clone(),
         }
     }
 
@@ -311,7 +375,14 @@ fn js_error(error: impl std::fmt::Display) -> Error {
 }
 
 /// Native functions that belong to the runtime itself.
-fn add_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rquickjs::Result<()> {
+fn add_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>, state: &State) -> rquickjs::Result<()> {
+    let outputs = state.outputs.clone();
+    let taken = move |id: u32, stream: String, size: f64| {
+        if let Some(stream) = output_stream(&stream) {
+            outputs.take(id, stream, size as usize);
+        }
+    };
+    natives.set("childTaken", Function::new(ctx.clone(), taken)?)?;
     // The low byte of every code unit.
     let latin1 = |ctx: Ctx<'js>, text: String| {
         let bytes: Vec<u8> = text.encode_utf16().map(|unit| unit as u8).collect();
@@ -345,6 +416,7 @@ impl Engine {
         let state = Rc::new(State {
             environment,
             sender,
+            outputs: Arc::default(),
             next_id: Cell::new(0),
             started: Instant::now(),
             outcome: RefCell::default(),
@@ -358,7 +430,7 @@ impl Engine {
             .with(
                 |ctx| -> rquickjs::Result<std::result::Result<Entry, String>> {
                     let natives = native::create(&ctx, &state)?;
-                    add_natives(&ctx, &natives)?;
+                    add_natives(&ctx, &natives, &state)?;
                     let start = || -> rquickjs::Result<Entry> {
                         let bootstrap: Function =
                             native::evaluate(&ctx, js::BOOTSTRAP, "kap:bootstrap")?;
@@ -662,6 +734,7 @@ impl Engine {
         self.dead.set(true);
         self.state.requests.borrow_mut().clear();
         self.state.children.kill_all();
+        self.state.outputs.end();
     }
 }
 
@@ -670,6 +743,7 @@ impl Drop for Engine {
         // Children outlive a plugin that ended normally, like `open` did in the old app.
         self.state.requests.borrow_mut().clear();
         self.state.files.borrow_mut().clear();
+        self.state.outputs.end();
     }
 }
 
@@ -855,5 +929,30 @@ mod tests {
         }
         // Freed memory is usable again.
         run("for (let i = 0; i < 100; i++) new Uint8Array(8 * 1024 * 1024);").unwrap();
+    }
+
+    #[test]
+    fn output_waits_for_room() {
+        let outputs = Arc::new(Outputs::default());
+        outputs.add(1, "stdout", OUTPUT_LIMIT + 1);
+        // Other streams have their own room.
+        outputs.add(1, "stderr", 1);
+        outputs.add(2, "stdout", 1);
+        let (sender, added) = mpsc::channel();
+        let writer = outputs.clone();
+        let thread = std::thread::spawn(move || {
+            writer.add(1, "stdout", OUTPUT_LIMIT);
+            sender.send(()).unwrap();
+            writer.add(1, "stdout", 1);
+            sender.send(()).unwrap();
+        });
+        let short = Duration::from_millis(50);
+        assert!(added.recv_timeout(short).is_err());
+        outputs.take(1, "stdout", 2);
+        added.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(added.recv_timeout(short).is_err());
+        outputs.end();
+        added.recv_timeout(Duration::from_secs(10)).unwrap();
+        thread.join().unwrap();
     }
 }

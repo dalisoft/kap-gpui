@@ -65,8 +65,9 @@ class ChildProcess extends EventEmitter {
     this.spawnfile = spec.file;
     this.spawnargs = [spec.argv0 || spec.file, ...spec.args];
     this.stdin = spec.stdio[0] === 'pipe' ? this._createInput() : null;
-    this.stdout = spec.stdio[1] === 'pipe' ? new Readable({read() {}}) : null;
-    this.stderr = spec.stdio[2] === 'pipe' ? new Readable({read() {}}) : null;
+    this._held = {stdout: 0, stderr: 0};
+    this.stdout = spec.stdio[1] === 'pipe' ? this._createOutput('stdout') : null;
+    this.stderr = spec.stdio[2] === 'pipe' ? this._createOutput('stderr') : null;
     this.stdio = [this.stdin, this.stdout, this.stderr];
     this._open = 1 + (this.stdout ? 1 : 0) + (this.stderr ? 1 : 0);
     try {
@@ -102,18 +103,32 @@ class ChildProcess extends EventEmitter {
     });
   }
 
+  // The child has to wait while the plugin leaves too much of its output unread.
+  _createOutput(name) {
+    const stream = new Readable({read: () => this._take(name)});
+    return stream.once('close', () => this._take(name));
+  }
+
+  _take(name) {
+    const size = this._held[name];
+    if (size === 0) return;
+    this._held[name] = 0;
+    native.childTaken(this._id, name, size);
+  }
+
   _event(type, payload) {
     switch (type) {
       case 'stdout':
       case 'stderr':
-        this[type].push(toBuffer(payload));
+        this._held[type] += payload.length;
+        if (this[type].push(toBuffer(payload)) || this[type].destroyed) this._take(type);
         break;
       case 'stdoutEnd':
       case 'stderrEnd': {
         const stream = this[type.slice(0, 6)];
         stream.push(null);
         // 'close' comes after the data was read, unless nobody reads it.
-        if (stream.readableFlowing === null && stream.listenerCount('readable') === 0) stream.resume();
+        this._discardUnread(stream);
         if (stream.destroyed || stream.readableEnded) this._closeOne();
         else stream.once('close', () => this._closeOne());
         break;
@@ -130,10 +145,17 @@ class ChildProcess extends EventEmitter {
         this.signalCode = signal === null ? null : signalName(signal);
         if (this.stdin) this.stdin.destroy();
         this.emit('exit', this.exitCode, this.signalCode);
+        process.nextTick(() => {
+          for (const stream of [this.stdout, this.stderr]) if (stream) this._discardUnread(stream);
+        });
         this._closeOne();
         break;
       }
     }
+  }
+
+  _discardUnread(stream) {
+    if (stream.readableFlowing === null && stream.listenerCount('readable') === 0) stream.resume();
   }
 
   _closeOne() {

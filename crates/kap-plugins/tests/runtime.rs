@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use kap_core::CaptureOptions;
+use kap_core::{CancelToken, CaptureOptions};
 use kap_plugins::RecordHook;
 use std::{fs, time::Duration};
 
@@ -196,4 +196,57 @@ fn sessions_run_timers_between_hooks_and_end_when_replaced() {
         before,
         "the replaced session still runs"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn child_output_waits_for_the_plugin() {
+    let fixture = Fixture::new();
+    let marker = fixture.dir.path().join("written");
+    let (result, _) = fixture.share(&format!(
+        r#"
+        const {{spawn}} = require('child_process');
+        const {{once}} = require('events');
+        const fs = require('fs');
+        const size = 20 * 1024 * 1024;
+        const child = spawn('sh', ['-c', 'head -c {size} /dev/zero; echo x > "$0"; echo end >&2', '{marker}']);
+        const errors = [];
+        child.stderr.on('data', part => errors.push(part));
+        // Nobody reads yet, first while JavaScript is busy, then while it waits.
+        const end = Date.now() + 300;
+        while (Date.now() < end);
+        await new Promise(resolve => setTimeout(resolve, 300));
+        assert.ok(!fs.existsSync('{marker}'), 'the child was not held back');
+        let received = 0;
+        child.stdout.on('data', part => {{ received += part.length; }});
+        assert.deepStrictEqual(await once(child, 'close'), [0, null]);
+        assert.strictEqual(received, size);
+        assert.strictEqual(Buffer.concat(errors).toString(), 'end\n');
+
+        // Output that is thrown away holds nothing back.
+        const ignored = spawn('head', ['-c', String(size), '/dev/zero']);
+        ignored.stdout.destroy();
+        assert.deepStrictEqual(await once(ignored, 'close'), [0, null]);
+        "#,
+        size = 20 * 1024 * 1024,
+        marker = marker.display()
+    ));
+    result.unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn unread_child_output_does_not_outlive_the_plugin() {
+    let fixture = Fixture::new();
+    let marker = fixture.dir.path().join("written");
+    let (result, _) = fixture.share_with(
+        &format!(
+            "require('child_process').spawn('sh', ['-c', 'head -c 20000000 /dev/zero; echo x > \"$0\"', '{}']).unref();",
+            marker.display()
+        ),
+        CancelToken::new(),
+    );
+    result.unwrap();
+    // The child goes on once the plugin is gone.
+    wait_for("end of the child", || marker.exists());
 }
