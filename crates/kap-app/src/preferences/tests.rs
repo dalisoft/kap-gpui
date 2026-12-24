@@ -27,6 +27,20 @@ fn opens_once_and_closes_with_escape(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn can_be_closed_from_elsewhere(cx: &mut TestAppContext) {
+    setup(cx);
+    cx.update(close);
+    for _ in 0..2 {
+        cx.update(open);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        cx.update(close);
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+    }
+}
+
+#[gpui::test]
 fn draws_every_kind_of_setting(cx: &mut TestAppContext) {
     setup(cx);
     let schema = serde_json::json!([

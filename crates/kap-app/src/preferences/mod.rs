@@ -44,6 +44,10 @@ pub fn open(cx: &mut App) {
     open_page(None, cx);
 }
 
+pub fn close(cx: &mut App) {
+    window::close(&WINDOW.into(), cx);
+}
+
 /// Shows Preferences with the list of available plugins.
 pub fn open_plugins(cx: &mut App) {
     open_page(Some(Page::Plugins), cx);

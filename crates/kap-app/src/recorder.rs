@@ -2,7 +2,7 @@
 use crate::{
     capture_backend::{self, Backend},
     cropper::{self, geometry},
-    dialog, editor, exports, host,
+    dialog, editor, exports, host, preferences,
     state::{self, AppState},
 };
 use gpui::{App, AppContext as _, AsyncApp, Entity, FutureExt as _, Global, Task};
@@ -216,6 +216,7 @@ pub fn start(target: Target, cx: &mut App) {
         return;
     }
     cancel_permission_wait(cx);
+    preferences::close(cx);
     let recorder = Recorder::global(cx);
     recorder.update(cx, |recorder, _| {
         recorder.pause_wanted.store(false, Ordering::Release);

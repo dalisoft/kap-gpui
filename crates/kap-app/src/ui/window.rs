@@ -128,6 +128,14 @@ pub fn focus(key: &SharedString, cx: &mut App) -> bool {
     exists
 }
 
+pub fn close(key: &SharedString, cx: &mut App) {
+    if let Some(Slot::Open(handle)) = cx.default_global::<Windows>().0.get(key) {
+        let handle = *handle;
+        // Fails when the user already closed it.
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
 pub fn is_active(key: &SharedString, cx: &mut App) -> bool {
     match cx.default_global::<Windows>().0.get(key) {
         Some(Slot::Open(handle)) => {
