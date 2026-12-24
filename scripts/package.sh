@@ -84,6 +84,11 @@ CONTROL
     rm -rf "$root"
     mkdir -p "$root"
     cp "$out/kap.exe" "$root/Kap.exe"
+    # A new Windows doesn't have it. See .cargo/config.toml.
+    if grep -qai 'vcruntime[0-9_]*\.dll' "$root/Kap.exe"; then
+      echo "Kap.exe needs the Visual C++ runtime" >&2
+      exit 1
+    fi
     scripts/fetch-tools.sh "$root" windows "$arch"
     powershell -NoProfile -Command "Compress-Archive -Force -Path 'dist/Kap' -DestinationPath 'dist/$name-windows-$arch.zip'"
     rm -rf "$root"

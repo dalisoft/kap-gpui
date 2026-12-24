@@ -119,6 +119,8 @@ commands:
             # The caches keep their names in a release, which changes the version in Cargo.lock.
             mkdir -p target
             cat Cargo.toml Cargo.lock rust-toolchain.toml >target/rust-key
+            # Only Windows has settings in there.
+            if [ -n "<< parameters.exe >>" ]; then cat .cargo/config.toml >>target/rust-key; fi
             cat scripts/build-ffmpeg.sh scripts/fetch-tools.sh >target/tools-key
             date +%G-%V >target/week
             if [ -s next-version ]; then scripts/set-version.sh "$(cat next-version)"; fi
