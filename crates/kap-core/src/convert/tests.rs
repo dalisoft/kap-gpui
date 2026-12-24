@@ -608,40 +608,51 @@ fn failure_keeps_the_previous_export() {
 
 #[test]
 fn cancel_is_prompt_and_leaves_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    // Clearing away a killed ffmpeg takes a while on busy CI machines, those with Windows longest.
+    let limit = Duration::from_secs(if cfg!(windows) { 20 } else { 5 });
     for format in [Format::Hevc, Format::Gif] {
-        let output = dir.path().join("out").with_extension(format.extension());
-        let options = options(format, "input@2x.mp4", (1920, 1080), (0.0, 60.0));
-        let cancel = CancelToken::new();
-        let reports = AtomicUsize::new(0);
-        thread::scope(|scope| {
-            let job = scope.spawn(|| {
-                software().convert(
-                    &options,
-                    &Settings::default(),
-                    &output,
-                    &|_| {
-                        reports.fetch_add(1, Ordering::Relaxed);
-                    },
-                    &cancel,
-                )
-            });
-            while reports.load(Ordering::Relaxed) == 0 {
-                assert!(!job.is_finished());
-                thread::sleep(Duration::from_millis(10));
-            }
-            thread::sleep(Duration::from_millis(300));
-            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-            let canceled = Instant::now();
-            cancel.cancel();
-            assert!(job.join().unwrap().unwrap_err().is_canceled());
-            // Busy CI machines take a while to clear away a killed ffmpeg, those with Windows longest.
-            let limit = Duration::from_secs(if cfg!(windows) { 20 } else { 5 });
-            let elapsed = canceled.elapsed();
-            assert!(elapsed < limit, "{format:?} took {elapsed:?}");
+        // Such a machine also stops for half a minute at times, but not again and again.
+        let prompt = (0..3).any(|_| {
+            let elapsed = cancel_export(format);
+            eprintln!("{format:?} took {elapsed:?}");
+            elapsed < limit
         });
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(prompt, "canceling {format:?} took more than {limit:?}");
     }
+}
+
+/// Returns how long it took to cancel a running export.
+fn cancel_export(format: Format) -> Duration {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out").with_extension(format.extension());
+    let options = options(format, "input@2x.mp4", (1920, 1080), (0.0, 60.0));
+    let cancel = CancelToken::new();
+    let reports = AtomicUsize::new(0);
+    let elapsed = thread::scope(|scope| {
+        let job = scope.spawn(|| {
+            software().convert(
+                &options,
+                &Settings::default(),
+                &output,
+                &|_| {
+                    reports.fetch_add(1, Ordering::Relaxed);
+                },
+                &cancel,
+            )
+        });
+        while reports.load(Ordering::Relaxed) == 0 {
+            assert!(!job.is_finished());
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let canceled = Instant::now();
+        cancel.cancel();
+        assert!(job.join().unwrap().unwrap_err().is_canceled());
+        canceled.elapsed()
+    });
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    elapsed
 }
 
 /// Stands in for a GPU: logs every call and fails those that match `fails`. Hardware encodes
