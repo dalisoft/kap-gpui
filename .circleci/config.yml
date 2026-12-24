@@ -271,6 +271,11 @@ jobs:
             log=$(bash .release-me/release.sh --plugins=git --dry-run $RELEASE_OPTIONS)
             echo "$log"
             echo "$log" | sed -n 's/.*Skipped Git tag \[v\(.*\)\] in DRY-RUN mode.*/\1/p' >next-version
+            # The type of a commit can be wrong. Without a change of what is in the app, there is no release.
+            last=$(git describe --tags --abbrev=0 --match 'v*')
+            changed=$(git diff --name-only "$last" HEAD |
+              grep -vE '^(\.circleci|\.github|docs|media)/|(^|/)tests/|tests\.rs$|\.md$|^\.[^/]*$|^scripts/check-' || true)
+            if [ -z "$changed" ]; then echo "Nothing in the app has changed since $last"; : >next-version; fi
             echo "Next release: $(cat next-version)"
       - persist_to_workspace: { root: ., paths: [next-version] }
 
