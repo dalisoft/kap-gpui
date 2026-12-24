@@ -50,6 +50,14 @@ scoop install dalisoft/kap-gpui
 
 To update Kap, quit it from its tray icon and run `scoop update` and then `scoop update kap-gpui`. To remove it, run `scoop uninstall kap-gpui`, which keeps your settings and recordings.
 
+### Windows with Chocolatey
+
+**Not available yet:** the [package](https://community.chocolatey.org/packages/kap-gpui) is waiting for the review of Chocolatey's moderators. Once it is approved, this will install Kap on Windows 10 or later:
+
+```powershell
+choco install kap-gpui
+```
+
 ### Download
 
 The packages for all systems are on the [releases](https://github.com/dalisoft/kap-gpui/releases) page. Take the one for your computer from the table below.
