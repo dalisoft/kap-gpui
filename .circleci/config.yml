@@ -408,9 +408,18 @@ jobs:
             git checkout -B main "$CIRCLE_SHA1"
             git branch --set-upstream-to origin/main
             next=$(cat next-version)
-            bash .release-me/release.sh --plugins=git,github-release $RELEASE_OPTIONS
+            # The releases of this repository are immutable: once one is public, no file can be added.
+            # So it stays a draft until it has all packages.
+            sed -i 's/gh release create /&--draft /' .release-me/plugins/github-release.sh
+            [ "$(grep -c 'gh release create --draft ' .release-me/plugins/github-release.sh)" = 2 ]
+            # An earlier try of this job may have stopped after making the draft.
+            if ! gh release view "v$next" >/dev/null; then
+              bash .release-me/release.sh --plugins=git,github-release $RELEASE_OPTIONS
+            fi
+            [ "$(gh release view "v$next" --json isDraft --jq .isDraft)" = true ]
             (cd packages && sha256sum Kap-* >SHA256SUMS)
-            gh release upload "v$next" packages/*
+            gh release upload "v$next" packages/* --clobber
+            gh release edit "v$next" --draft=false
 
 workflows:
   build:
