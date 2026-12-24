@@ -108,4 +108,4 @@ Keep [LICENSE.md](LICENSE.md) and the credits of the original project. Add new a
 - Recording and hardware encoding on real Intel, NVIDIA and AMD computers, and on Windows, are untested.
 - The macOS builds are not notarized.
 - Dark mode, the conversion view, plugin settings and dialogs still need a side-by-side comparison with Kap 3.
-- `scripts/build-ffmpeg.sh` has built FFmpeg on macOS, Linux x86-64 and Windows. On Linux ARM64 it hasn't run yet.
+- `scripts/build-ffmpeg.sh` has built FFmpeg on macOS, Linux (x86-64 and ARM64) and Windows. On ARM64 it needs GCC 12 or later, because x265 has ARMv9 instructions.
