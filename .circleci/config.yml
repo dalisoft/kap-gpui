@@ -390,7 +390,15 @@ jobs:
       - find-earlier-pass
       - check
       - remember-pass
+      - run: choco install innosetup --version 6.7.1 -y --no-progress
       - package: { targets: x86_64-pc-windows-msvc }
+      - run:
+          name: Try the installer
+          command: |
+            for setup in packages/*-setup.exe; do
+              version=${setup#packages/Kap-}
+              scripts/check-installer.sh "$setup" "${version%%-windows*}"
+            done
       - store_artifacts: { path: packages }
 
   release:

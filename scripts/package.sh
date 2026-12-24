@@ -91,6 +91,14 @@ CONTROL
     fi
     scripts/fetch-tools.sh "$root" windows "$arch"
     powershell -NoProfile -Command "Compress-Archive -Force -Path 'dist/Kap' -DestinationPath 'dist/$name-windows-$arch.zip'"
+    # Without Inno Setup, there is only the zip.
+    iscc=$(command -v ISCC || echo "/c/Program Files (x86)/Inno Setup 6/ISCC.exe")
+    if [ -x "$iscc" ]; then
+      # Git Bash otherwise takes the options for paths.
+      MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$iscc" /Qp "/DVersion=$version" \
+        "/DSource=$(cygpath -aw "$root")" "/O$(cygpath -aw dist)" "/F$name-windows-$arch-setup" \
+        "$(cygpath -aw packaging/kap.iss)"
+    fi
     rm -rf "$root"
     ;;
 esac

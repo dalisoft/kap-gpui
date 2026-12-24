@@ -41,7 +41,7 @@ The packages for all systems are on the [releases](https://github.com/dalisoft/k
 | macOS 13 or later, Intel | `Kap-…-macos-x86_64.dmg` |
 | Linux x86-64 | `Kap-…-linux-x86_64.deb` or `.tar.gz` |
 | Linux ARM64 | `Kap-…-linux-aarch64.deb` or `.tar.gz` |
-| Windows x86-64 | `Kap-…-windows-x86_64.zip` |
+| Windows 10 or later, x86-64 | `Kap-…-windows-x86_64-setup.exe`, or `.zip` to run it without installing |
 | Windows ARM64 | Not available yet: **limited by CI** |
 
 **Limited by CI** means that the free build service of this project has no such computer, so a package could be neither built there nor tested. If you'd like to see it, you can support the project on [GitHub Sponsors](https://github.com/sponsors/dalisoft) or [Patreon](https://www.patreon.com/dalisoft). That helps to pay for more and faster build computers.
