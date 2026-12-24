@@ -60,11 +60,11 @@ Measured on a Mac with an M1 Max (10 cores) and macOS 15.8.
 | Memory with the selection open | 486 MB | 214 MB |
 | Processor use with the selection open | 2.8% | 0.0% |
 | Processes | 5 | 1 |
-| Size of the installed app | 289 MB | 128 MB |
+| Size of the installed app | 289 MB | 69 MB |
 
-Except for the size, these are the median of 5 launches with new profiles and two 2560 × 1440 Retina displays. The very first launch took longer: 2.1 s and 0.63 s. Both apps ran natively on Apple silicon.
+Except for the size, these are the median of 5 launches with new profiles and two 2560 × 1440 Retina displays. The very first launch took longer: 2.1 s and 0.63 s. Both apps ran natively on Apple silicon. The size is that of version 4.0.0; the other numbers, and the exports below, come from a build shortly before it.
 
-In Kap GPUI, the selection closes about 40 ms after you press Esc and is back about 165 ms after you press the menu bar icon (4 tries each). While it waits in the menu bar, it needs 29 MB of memory and 0.0% of the processor. FFmpeg and FFprobe are 86 MB of its 128 MB.
+In Kap GPUI, the selection closes about 40 ms after you press Esc and is back about 165 ms after you press the menu bar icon (4 tries each). While it waits in the menu bar, it needs 29 MB of memory and 0.0% of the processor. FFmpeg and FFprobe are 36 MB of the 69 MB that the app takes on the disk.
 
 Exporting a 10-second 4K screen recording at 60 fps (code on screen, partly scrolling):
 
@@ -89,8 +89,8 @@ Kap is free for everyone, without an account, watermarks or time limits. Downloa
 
 | System | File |
 | --- | --- |
-| macOS 13 or later, Apple silicon | `Kap-arm64.dmg` |
-| macOS 13 or later, Intel | `Kap-x64.dmg` |
+| macOS 13 or later, Apple silicon | `Kap-…-macos-aarch64.dmg` |
+| macOS 13 or later, Intel | `Kap-…-macos-x86_64.dmg` |
 | Linux x86-64 | `Kap-…-linux-x86_64.deb` or `.tar.gz` |
 | Linux ARM64 | `Kap-…-linux-aarch64.deb` or `.tar.gz` |
 | Windows x86-64 | `Kap-…-windows-x86_64.zip` |
