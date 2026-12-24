@@ -33,15 +33,28 @@ mod ui;
 
 use gpui::{App, AppContext as _, QuitMode};
 use gpui_component::Theme;
-use instance::Instance;
+use instance::{Former, Instance};
 use std::time::Duration;
 
 fn main() {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("warn,kap=info"));
 
     let arguments = links::launch_arguments();
-    let (requests, sender, lock) = match instance::acquire(&kap_core::paths::data_dir(), &arguments)
-    {
+    let mut dir = kap_core::paths::data_dir();
+    if let Some(former) = kap_core::paths::former_data_dir() {
+        match instance::move_former(&former, &dir) {
+            Ok(Former::Nothing) => {}
+            Ok(Former::Moved) => {
+                if let Err(error) = login::replace_former() {
+                    log::warn!("Could not replace the former login item: {error}");
+                }
+            }
+            // It gets the request, like from any later launch.
+            Ok(Former::Running) => dir = former,
+            Err(error) => log::warn!("Could not move the data of version 4.0.0: {error}"),
+        }
+    }
+    let (requests, sender, lock) = match instance::acquire(&dir, &arguments) {
         Ok(Instance::First {
             requests,
             sender,
@@ -82,7 +95,7 @@ fn main() {
 }
 
 fn start(arguments: Vec<String>, cx: &mut App) {
-    cx.set_app_identity("com.wulkano.kap.native", "Kap");
+    cx.set_app_identity(kap_core::paths::APP_ID, "Kap");
     gpui_component::init(cx);
     Theme::sync_system_appearance(None, cx);
     state::init(cx);

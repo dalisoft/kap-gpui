@@ -65,6 +65,30 @@ pub fn acquire(dir: &Path, request: &Request) -> io::Result<Instance> {
     })
 }
 
+pub enum Former {
+    Nothing,
+    Moved,
+    /// A Kap that still uses the folder.
+    Running,
+}
+
+/// Moves the data folder of version 4.0.0, unless there already is a new one.
+pub fn move_former(former: &Path, dir: &Path) -> io::Result<Former> {
+    if dir.exists() || !former.is_dir() {
+        return Ok(Former::Nothing);
+    }
+    // Closed before the move, which Windows otherwise refuses.
+    if let Ok(lock) = File::options()
+        .write(true)
+        .open(former.join("instance.lock"))
+        && matches!(lock.try_lock(), Err(TryLockError::WouldBlock))
+    {
+        return Ok(Former::Running);
+    }
+    std::fs::rename(former, dir)?;
+    Ok(Former::Moved)
+}
+
 /// A name for the data folder's socket or pipe, where the folder itself can't hold it.
 fn id(dir: &Path) -> String {
     let mut hasher = DefaultHasher::new();
@@ -338,6 +362,33 @@ fn forward(dir: &Path, request: &Request) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn former_data_is_moved_once_and_never_while_in_use() {
+        let parent = tempfile::tempdir().unwrap();
+        let (former, dir) = (parent.path().join("former"), parent.path().join("new"));
+        let move_it = || move_former(&former, &dir).unwrap();
+        assert!(matches!(move_it(), Former::Nothing));
+
+        std::fs::create_dir(&former).unwrap();
+        std::fs::write(former.join("settings.json"), "old").unwrap();
+        let running = acquire(&former, &vec![]).unwrap();
+        assert!(matches!(move_it(), Former::Running));
+        assert!(!dir.exists());
+
+        // Without a listener, which would keep the folder in use.
+        drop(running);
+        std::fs::remove_dir_all(&former).ok();
+        std::fs::create_dir_all(&former).unwrap();
+        std::fs::write(former.join("settings.json"), "old").unwrap();
+        assert!(matches!(move_it(), Former::Moved));
+        assert!(!former.exists());
+
+        // The new data stays, even if the former version ran again.
+        std::fs::create_dir(&former).unwrap();
+        assert!(matches!(move_it(), Former::Nothing));
+        assert_eq!(std::fs::read(dir.join("settings.json")).unwrap(), b"old");
+    }
 
     #[test]
     fn later_launches_are_forwarded() {

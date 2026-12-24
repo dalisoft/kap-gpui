@@ -33,7 +33,7 @@ pub fn open(cx: &mut App) -> Task<()> {
         }),
         kind: WindowKind::Normal,
         is_resizable: false,
-        app_id: Some("com.wulkano.kap.native".into()),
+        app_id: Some(kap_core::paths::APP_ID.into()),
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {

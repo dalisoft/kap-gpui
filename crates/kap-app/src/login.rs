@@ -1,9 +1,11 @@
 //! Starting Kap when the user logs in. `--hidden` keeps that launch in the tray.
+#[cfg(any(not(windows), test))]
+use kap_core::paths::APP_ID;
+#[cfg(not(windows))]
+use kap_core::paths::FORMER_APP_ID;
 use std::{io, path::Path};
 
 pub const HIDDEN_FLAG: &str = "--hidden";
-#[cfg(not(windows))]
-const ID: &str = "com.wulkano.kap.native";
 
 /// Registers or removes the login item for the current user.
 pub fn set_start_at_login(enabled: bool) -> io::Result<()> {
@@ -15,22 +17,35 @@ pub fn set_start_at_login(enabled: bool) -> io::Result<()> {
     apply(enabled, &executable)
 }
 
+/// Replaces the login item of version 4.0.0, which had another ID. On Windows it had the same name.
+pub fn replace_former() -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        let former = entry_file(FORMER_APP_ID)?;
+        if former.exists() {
+            set_start_at_login(true)?;
+            std::fs::remove_file(former)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn entry_file(id: &str) -> io::Result<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    let file = dirs::home_dir().map(|home| home.join(format!("Library/LaunchAgents/{id}.plist")));
+    #[cfg(not(target_os = "macos"))]
+    let file = dirs::config_dir().map(|config| config.join(format!("autostart/{id}.desktop")));
+    file.ok_or_else(|| io::Error::other("there is no home folder"))
+}
+
 #[cfg(not(windows))]
 fn apply(enabled: bool, executable: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
-    let (folder, name, content) = (
-        dirs::home_dir().map(|home| home.join("Library/LaunchAgents")),
-        format!("{ID}.plist"),
-        launch_agent(executable),
-    );
+    let content = launch_agent(executable);
     #[cfg(not(target_os = "macos"))]
-    let (folder, name, content) = (
-        dirs::config_dir().map(|config| config.join("autostart")),
-        format!("{ID}.desktop"),
-        desktop_entry(executable),
-    );
-    let folder = folder.ok_or_else(|| io::Error::other("there is no home folder"))?;
-    write_entry(&folder.join(name), enabled.then_some(content))
+    let content = desktop_entry(executable);
+    write_entry(&entry_file(APP_ID)?, enabled.then_some(content))
 }
 
 #[cfg(windows)]
@@ -75,7 +90,7 @@ fn launch_agent(executable: &Path) -> String {
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>com.wulkano.kap.native</string>
+	<string>{APP_ID}</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>{path}</string>

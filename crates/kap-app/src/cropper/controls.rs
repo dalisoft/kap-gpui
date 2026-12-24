@@ -71,7 +71,7 @@ fn open(minimized: bool, cx: &mut App) {
         kind: WindowKind::Normal,
         focus: !minimized,
         is_resizable: false,
-        app_id: Some("com.wulkano.kap.native".into()),
+        app_id: Some(kap_core::paths::APP_ID.into()),
         ..Default::default()
     };
     let opened = cx.open_window(options, move |window, cx| {

@@ -505,7 +505,7 @@ mod platform {
 
     impl ksni::Tray for Item {
         fn id(&self) -> String {
-            "com.wulkano.kap.native".into()
+            kap_core::paths::APP_ID.into()
         }
         fn title(&self) -> String {
             "Kap".into()

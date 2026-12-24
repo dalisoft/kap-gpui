@@ -1081,7 +1081,7 @@ fn begin(options: CaptureOptions) -> Result<Box<dyn Recording>> {
         wait(&content)?.map_err(|error| completion_error("could not list the screens", error))?;
     let filter = content_filter(&content, options.display_id)?;
     let tap = Tap::new(shared.clone());
-    let queue = DispatchQueue::new("com.wulkano.kap.capture", None);
+    let queue = DispatchQueue::new("com.dalisoft.kap.capture", None);
 
     let config = stream_configuration(&options, &area, scale);
     let stream = unsafe {

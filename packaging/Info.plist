@@ -4,7 +4,7 @@
 <dict>
   <key>CFBundleName</key><string>Kap</string>
   <key>CFBundleDisplayName</key><string>Kap</string>
-  <key>CFBundleIdentifier</key><string>com.wulkano.kap.native</string>
+  <key>CFBundleIdentifier</key><string>com.dalisoft.kap.gpui</string>
   <key>CFBundleExecutable</key><string>kap</string>
   <key>CFBundleIconFile</key><string>icon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
