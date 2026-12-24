@@ -333,3 +333,60 @@ fn a_moving_picture_lasts_until_stop() {
     let (video, ..) = inspect(&path);
     assert!((video - 2.0).abs() < 0.005, "video lasts {video}");
 }
+
+#[test]
+fn strips_above_a_page_are_a_part_of_its_window() {
+    let window = |id, pid, title: &str, [x, y, width, height]: [f64; 4]| {
+        let info = WindowInfo {
+            id,
+            app_name: "App".into(),
+            title: title.into(),
+            bounds: Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+        };
+        (pid, info)
+    };
+    let join = |windows| {
+        join_strips(windows)
+            .into_iter()
+            .map(
+                |WindowInfo {
+                     id, title, bounds, ..
+                 }| {
+                    (id, title, [bounds.x, bounds.y, bounds.width, bounds.height])
+                },
+            )
+            .collect::<Vec<_>>()
+    };
+
+    // What Chromium has in full screen on the second display.
+    let chromium = vec![
+        window(1, 7, "", [2560.0, 0.0, 2560.0, 132.0]),
+        window(2, 7, "", [2560.0, 0.0, 2560.0, 41.0]),
+        window(3, 7, "", [2560.0, 41.0, 2560.0, 47.0]),
+        window(9, 8, "Other", [0.0, 25.0, 800.0, 600.0]),
+        window(4, 7, "Page", [2560.0, 88.0, 2560.0, 1352.0]),
+    ];
+    assert_eq!(
+        join(chromium),
+        [
+            (4, "Page".into(), [2560.0, 0.0, 2560.0, 1440.0]),
+            (9, "Other".into(), [0.0, 25.0, 800.0, 600.0]),
+        ]
+    );
+
+    // Another app, another width, a gap, and two windows that share the display.
+    let separate = vec![
+        window(1, 8, "", [0.0, 0.0, 1000.0, 88.0]),
+        window(2, 7, "", [0.0, 0.0, 900.0, 88.0]),
+        window(3, 7, "", [0.0, 0.0, 1000.0, 50.0]),
+        window(4, 7, "Page", [0.0, 88.0, 1000.0, 800.0]),
+        window(5, 9, "Top", [0.0, 25.0, 1000.0, 400.0]),
+        window(6, 9, "Bottom", [0.0, 425.0, 1000.0, 400.0]),
+    ];
+    assert_eq!(join(separate.clone()).len(), separate.len());
+}

@@ -161,12 +161,13 @@ pub fn windows() -> Result<Vec<WindowInfo>> {
     // return dictionaries with string keys.
     let list = unsafe { &*(&raw const *list).cast::<NSArray<NSDictionary<NSString, AnyObject>>>() };
     let own_pid = f64::from(std::process::id());
-    Ok(list
+    let windows = list
         .iter()
         .filter_map(|window| {
+            let pid = dict_number(&window, "kCGWindowOwnerPID")?;
             if dict_number(&window, "kCGWindowLayer")? != 0.0
                 || dict_number(&window, "kCGWindowAlpha")? == 0.0
-                || dict_number(&window, "kCGWindowOwnerPID")? == own_pid
+                || pid == own_pid
             {
                 return None;
             }
@@ -182,16 +183,74 @@ pub fn windows() -> Result<Vec<WindowInfo>> {
                 width: dict_number(bounds, "Width")?,
                 height: dict_number(bounds, "Height")?,
             };
-            (bounds.width >= MIN_WINDOW_SIZE && bounds.height >= MIN_WINDOW_SIZE).then(|| {
-                WindowInfo {
-                    id: dict_number(&window, "kCGWindowNumber").unwrap_or_default() as u64,
-                    app_name: dict_string(&window, "kCGWindowOwnerName"),
-                    title: dict_string(&window, "kCGWindowName"),
-                    bounds,
-                }
-            })
+            let info = WindowInfo {
+                id: dict_number(&window, "kCGWindowNumber").unwrap_or_default() as u64,
+                app_name: dict_string(&window, "kCGWindowOwnerName"),
+                title: dict_string(&window, "kCGWindowName"),
+                bounds,
+            };
+            Some((pid as i64, info))
         })
-        .collect())
+        .collect();
+    let mut windows = join_strips(windows);
+    windows.retain(|WindowInfo { bounds, .. }| {
+        bounds.width >= MIN_WINDOW_SIZE && bounds.height >= MIN_WINDOW_SIZE
+    });
+    Ok(windows)
+}
+
+/// Chromium's tabs and toolbar are windows of their own in full screen, above the one with the page
+/// and exactly as wide. They become one window, in the place of the frontmost of them.
+fn join_strips(windows: Vec<(i64, WindowInfo)>) -> Vec<WindowInfo> {
+    let mut windows: Vec<_> = windows.into_iter().map(Some).collect();
+    for index in 0..windows.len() {
+        let Some((pid, page)) = windows[index].clone() else {
+            continue;
+        };
+        let bounds = page.bounds;
+        let strips: Vec<usize> = (0..windows.len())
+            .filter(|&other| {
+                windows[other].as_ref().is_some_and(|(owner, strip)| {
+                    *owner == pid
+                        && (strip.bounds.x - bounds.x).abs() < 1.0
+                        && (strip.bounds.width - bounds.width).abs() < 1.0
+                        && strip.bounds.height < bounds.height / 3.0
+                        && strip.bounds.y < bounds.y
+                })
+            })
+            .collect();
+        // Upwards from the page, as long as there is no gap.
+        let mut top = bounds.y;
+        while let Some(higher) = strips
+            .iter()
+            .filter_map(|&strip| Some(windows[strip].as_ref()?.1.bounds))
+            .find(|strip| strip.y < top && strip.y + strip.height > top - 1.0)
+        {
+            top = higher.y;
+        }
+        if top == bounds.y {
+            continue;
+        }
+        let mut joined = page;
+        joined.bounds.y = top;
+        joined.bounds.height += bounds.y - top;
+        let mut place = index;
+        windows[index] = None;
+        for strip in strips {
+            if let Some((_, info)) = windows[strip].take_if(|(_, info)| info.bounds.y >= top) {
+                place = place.min(strip);
+                if joined.title.is_empty() {
+                    joined.title = info.title;
+                }
+            }
+        }
+        windows[place] = Some((pid, joined));
+    }
+    windows
+        .into_iter()
+        .flatten()
+        .map(|(_, window)| window)
+        .collect()
 }
 
 fn dict_number(dict: &NSDictionary<NSString, AnyObject>, key: &str) -> Option<f64> {
