@@ -87,8 +87,8 @@ Download the latest build from the [releases](https://github.com/dalisoft/kap-gp
 
 | System | File |
 | --- | --- |
-| macOS 13 or later, Apple silicon | `Kap-…-macos-aarch64.dmg` |
-| macOS 13 or later, Intel | `Kap-…-macos-x86_64.dmg` |
+| macOS 13 or later, Apple silicon | `Kap-arm64.dmg` |
+| macOS 13 or later, Intel | `Kap-x64.dmg` |
 | Linux x86-64 | `Kap-…-linux-x86_64.deb` or `.tar.gz` |
 | Windows x86-64 | `Kap-…-windows-x86_64.zip` |
 
