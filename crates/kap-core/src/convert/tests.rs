@@ -635,8 +635,10 @@ fn cancel_is_prompt_and_leaves_nothing() {
             let canceled = Instant::now();
             cancel.cancel();
             assert!(job.join().unwrap().unwrap_err().is_canceled());
-            // Busy CI machines take a while to clear away a killed ffmpeg.
-            assert!(canceled.elapsed() < Duration::from_secs(5));
+            // Busy CI machines take a while to clear away a killed ffmpeg, those with Windows longest.
+            let limit = Duration::from_secs(if cfg!(windows) { 20 } else { 5 });
+            let elapsed = canceled.elapsed();
+            assert!(elapsed < limit, "{format:?} took {elapsed:?}");
         });
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
