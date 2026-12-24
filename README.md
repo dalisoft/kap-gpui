@@ -81,9 +81,31 @@ Processor time adds up all cores, so it shows how much work is left for your oth
 
 This is a pre-release. macOS on Apple silicon is tested the most. Recording on Linux (X11 and Wayland) and Windows has not been tried on many real computers yet. Of the hardware encoders, only Apple's has been tried on real hardware so far; the others are covered by automated tests that stand in for the hardware.
 
-## Get Kap
+## Installation
 
-Kap is free for everyone, without an account, watermarks or time limits. Download the latest build from the [releases](https://github.com/dalisoft/kap-gpui/releases).
+Kap is free for everyone, without an account, watermarks or time limits.
+
+### macOS with Homebrew
+
+You need macOS 13 or later and [Homebrew](https://brew.sh).
+
+```sh
+brew install --cask dalisoft/tap/kap-gpui
+```
+
+| To | Run |
+| --- | --- |
+| Update Kap | `brew upgrade --cask kap-gpui` |
+| Remove Kap | `brew uninstall --cask kap-gpui` |
+| Remove Kap, its settings and its plugins | `brew uninstall --zap --cask kap-gpui` |
+
+None of them deletes your recordings. The app is called `Kap.app`, like the original. If you have that one from Homebrew, remove it first with `brew uninstall --cask kap`.
+
+The builds are not notarized by Apple. When macOS refuses to open Kap, go to **System Settings → Privacy & Security** and choose **Open Anyway**. After an update, macOS can ask for the screen recording permission again.
+
+### Download
+
+The packages for all systems are on the [releases](https://github.com/dalisoft/kap-gpui/releases) page. Take the one for your computer from the table below.
 
 ### Supported platforms
 
@@ -97,8 +119,6 @@ Kap is free for everyone, without an account, watermarks or time limits. Downloa
 | Windows ARM64 | Not available yet: **limited by CI** |
 
 **Limited by CI** means that the free build service of this project has no such computer, so a package could be neither built there nor tested. If you'd like to see it, you can support the project on [GitHub Sponsors](https://github.com/sponsors/dalisoft) or [Patreon](https://www.patreon.com/dalisoft). That helps to pay for more and faster build computers.
-
-The builds are not notarized by Apple. When macOS refuses to open Kap, go to **System Settings → Privacy & Security** and choose **Open Anyway**. After an update, macOS can ask for the screen recording permission again.
 
 ## How to use Kap
 
