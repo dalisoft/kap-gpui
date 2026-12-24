@@ -42,4 +42,4 @@ A scope is optional: `app`, `capture`, `core` or `plugins`, as in `fix(capture):
 
 ## Release
 
-Every push to `main` is built and tested on all systems. When it contains a change worth releasing, [release-me](https://github.com/dalisoft/release-me) creates the tag and the GitHub release, and the packages are added to it. There is nothing to do by hand.
+Every push is linted and tested on Linux. When a push to `main` contains a change worth releasing, it is also tested and built on all systems. Then [release-me](https://github.com/dalisoft/release-me) creates the tag and the GitHub release, and the packages are added to it. There is nothing to do by hand.

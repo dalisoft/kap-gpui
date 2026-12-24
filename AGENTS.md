@@ -57,7 +57,7 @@ ffmpeg, ffprobe and gifsicle run as separate programs. Never link them into the 
 
 ## Check
 
-Before every push, run the checks in [contributing.md](contributing.md#check): format, clippy without warnings, and all tests. CircleCI repeats them and builds the packages. Never do release or ffmpeg builds on the maintainer's Mac. A full run costs several thousand of the 30,000 free credits of a month, so collect changes before a push to `main`, and use `[skip ci]` for documentation.
+Before every push, run the checks in [contributing.md](contributing.md#check): format, clippy without warnings, and all tests. CircleCI repeats them and builds the packages. Never do release or ffmpeg builds on the maintainer's Mac. A run with all builds costs several thousand of the 30,000 free credits of a month, so collect changes before a push to `main`. Files that have already passed are not linted and tested again, and without a change in the app nothing is built. So documentation needs no `[skip ci]`, which could also skip the code in the same push.
 
 Report results as they are. Say what failed, what was skipped and what was never tried on real hardware. The README may only claim what was measured or tested, with the conditions.
 
