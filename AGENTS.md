@@ -64,7 +64,14 @@ Report results as they are. Say what failed, what was skipped and what was never
 ## Commits
 
 - **One change per commit.** Don't mix a fix, a refactoring and documentation, or two separate fixes.
-- **Conventional Commits**, as [contributing.md](contributing.md#commit) describes. The version and release notes are made from them, so choose the type with care.
+- **Conventional Commits:** `type(scope): what the commit does`. The scope is optional: `app`, `capture`, `core` or `plugins`.
+- **The type decides about a release**, as the table in [contributing.md](contributing.md#commit) shows, so choose it by what changes for users:
+  - `feat`, `fix`, `perf` and `refactor` are only for code that ends up in the app. They start the Mac and Windows builds and publish a version.
+  - A fix of the pipeline is `ci: …`, not `fix(ci): …`. A fix of a test is `test: …`, and one of the documentation is `docs: …`.
+  - `!` or `BREAKING CHANGE:` raises the major version. Ask the maintainer first.
+- **The subject is for users**, because it becomes a line of the release notes. Use the imperative, a small first letter and no period at the end, in about 70 characters: `fix(capture): keep the sound in sync on long recordings`.
+- **The body says why**, if the subject doesn't make it clear: the cause of a bug, the numbers of a performance change, or what was not tested.
+- **Every commit works by itself.** It compiles and passes the tests, so that any of them can be reverted.
 - **Every commit is signed.** Sign unsigned commits before a push. If signing fails, ask; don't push without it.
 - **Name the source.** If a change comes from a pull request or issue, including those of the original Kap, mention it in the commit message.
 - Remove leftovers before committing. No build output, logs, scratch files, debug code or signing material.
