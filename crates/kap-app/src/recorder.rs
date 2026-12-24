@@ -608,14 +608,15 @@ pub fn quit(cx: &mut App) {
     if !exports::has_running(cx) {
         return quit_now(cx);
     }
+    exports::open(cx);
     let answer = dialog::ask(
-        "Kap is still exporting.",
-        "Quitting now cancels the exports that aren't finished.",
-        &["Cancel", "Quit Anyway"],
+        "Do you want to continue exporting?",
+        "Kap is currently exporting files. If you quit, the export task will be canceled.",
+        &["Quit", "Continue"],
         cx,
     );
     cx.spawn(async move |cx| {
-        if answer.await == Some(1) {
+        if answer.await == Some(0) {
             cx.update(quit_now);
         }
     })
