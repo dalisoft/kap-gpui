@@ -16,6 +16,7 @@ Don't change these without asking.
 | Topic | Decision |
 | --- | --- |
 | Default format | H.265 |
+| Launch | Unlike Kap 3, Kap starts in the menu bar or tray and opens nothing, also after an update or when it is opened again. Only a click on the icon, the shortcut or a menu opens the selection. Without a tray, as on some Linux desktops, it opens at launch |
 | Recording | 30 fps by default, 60 fps is optional |
 | Exporting | 30 fps until another rate is chosen for the format, also from a 60 fps recording. At most 4K (3840 x 2160) until another size is chosen, also from a larger display |
 | Hardware encoding and decoding | Both on by default, as two separate switches in Preferences |

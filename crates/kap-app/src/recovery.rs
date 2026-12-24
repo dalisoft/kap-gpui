@@ -1,5 +1,5 @@
 //! Offers what a crash left behind.
-use crate::{cropper, dialog, editor, recorder, state::AppState};
+use crate::{dialog, editor, recorder, state::AppState};
 use gpui::{App, AppContext as _};
 use kap_core::history::{ActiveRecording, History, PastRecording, Recovery};
 
@@ -42,9 +42,9 @@ pub fn check(cx: &mut App) -> bool {
                     cx,
                 );
             }
-            // As if there had been nothing to check, unless something else was opened.
-            if !offer(recovery, cx) && !crate::launched_hidden() && cx.windows().is_empty() {
-                cropper::open(cx);
+            // As if there had been nothing to check.
+            if !offer(recovery, cx) {
+                crate::show_without_tray(cx);
             }
         });
     })

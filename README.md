@@ -122,7 +122,7 @@ Measured on a Mac with an M1 Max (10 cores) and macOS 15.8.
 | Processes | 5 | 1 |
 | Size of the installed app | 289 MB | 69 MB |
 
-Except for the size, these are the median of 5 launches with new profiles and two 2560 × 1440 Retina displays. The very first launch took longer: 2.1 s and 0.63 s. Both apps ran natively on Apple silicon. The size is that of version 4.0.0; the other numbers, and the exports below, come from a build shortly before it.
+Except for the size, these are the median of 5 launches with new profiles and two 2560 × 1440 Retina displays. The very first launch took longer: 2.1 s and 0.63 s. Both apps ran natively on Apple silicon and opened the selection at launch, which Kap GPUI no longer does. The size is that of version 4.0.0; the other numbers, and the exports below, come from a build shortly before it.
 
 In Kap GPUI, the selection closes about 40 ms after you press Esc and is back about 165 ms after you press the menu bar icon (4 tries each). While it waits in the menu bar, it needs 29 MB of memory and 0.0% of the processor. FFmpeg and FFprobe are 36 MB of the 69 MB that the app takes on the disk.
 
@@ -143,7 +143,7 @@ This is a pre-release. macOS on Apple silicon is tested the most. Recording on L
 
 ## How to use Kap
 
-Click the menu bar icon to bring up the screen recorder. After selecting what portion of the screen you'd like to record, hit the record button to start recording. Click the menu bar icon again to stop the recording.
+Kap starts in the menu bar, or in the tray on Windows and Linux, without opening a window. Click its icon to bring up the screen recorder. After selecting what portion of the screen you'd like to record, hit the record button to start recording. Click the menu bar icon again to stop the recording.
 
 > Tip: While recording, Option-click the menu bar icon to pause or right-click for more options.
 

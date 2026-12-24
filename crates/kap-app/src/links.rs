@@ -98,14 +98,14 @@ pub fn launch_arguments() -> Vec<String> {
         .collect()
 }
 
-/// Opens everything Kap understands. A launch without arguments shows the cropper, or how to stop
-/// the recording when there is no tray for that.
+/// Opens everything Kap understands. A launch without arguments shows nothing, as the tray has it all.
+/// Without a tray it shows the cropper, or how to stop the recording.
 pub fn open(arguments: &[String], cx: &mut App) {
-    if arguments.is_empty() {
-        if recorder::phase(cx) != Phase::Idle && !tray::is_available(cx) {
-            cropper::controls::show(cx);
-        } else {
+    if arguments.is_empty() && !tray::is_available(cx) {
+        if recorder::phase(cx) == Phase::Idle {
             cropper::open(cx);
+        } else {
+            cropper::controls::show(cx);
         }
     }
     for argument in arguments {

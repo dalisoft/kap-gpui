@@ -76,8 +76,9 @@ fn main() {
     app.on_open_urls(move |urls| {
         let _ = sender.try_send(urls);
     });
+    // Opening Kap again shows nothing either: its icon in the menu bar opens the cropper.
     app.on_reopen(|cx| {
-        if cx.windows().is_empty() {
+        if !tray::is_available(cx) && cx.windows().is_empty() {
             cropper::open(cx);
         }
     });
@@ -126,8 +127,7 @@ fn start(arguments: Vec<String>, cx: &mut App) {
         Ok("exports") => exports::open(cx),
         Ok(_) => {}
         Err(_) if !arguments.is_empty() => links::open(&arguments, cx),
-        Err(_) if launched_hidden() => show_without_tray(cx),
-        Err(_) if !recovered => cropper::open(cx),
+        Err(_) if !recovered => show_without_tray(cx),
         Err(_) => {}
     }
 }
@@ -147,12 +147,12 @@ fn detect_hardware(cx: &mut App) {
     .detach();
 }
 
-/// Starting hidden makes sense only with a tray. At login Kap may be faster than the panel.
+/// Kap starts in the tray and shows nothing. Without a tray there would be no way to use it, so then
+/// the cropper opens. At login Kap may be faster than the panel, which has the tray.
 fn show_without_tray(cx: &mut App) {
+    let wait = Duration::from_secs(if launched_hidden() { 10 } else { 2 });
     cx.spawn(async move |cx| {
-        cx.background_executor()
-            .timer(Duration::from_secs(10))
-            .await;
+        cx.background_executor().timer(wait).await;
         cx.update(|cx| {
             if !tray::is_available(cx) && cx.windows().is_empty() {
                 cropper::open(cx);
