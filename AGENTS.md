@@ -85,7 +85,7 @@ Report results as they are. Say what failed, what was skipped and what was never
 
 ## Releases
 
-A push to `main` makes the release by itself, through [release-me](https://github.com/dalisoft/release-me). Don't create tags, releases or version bumps by hand. Releases are pre-releases until the maintainer decides otherwise.
+A push to `main` makes the release by itself, through [release-me](https://github.com/dalisoft/release-me). Don't create tags, releases or version bumps by hand. Releases are pre-releases until the maintainer decides otherwise. Releases are immutable: once one is public, its files and tag can't change, and the version number can't be used again. So a release stays a draft until it has all packages.
 
 ## Credits and license
 
