@@ -3,14 +3,14 @@
 # lint -> test -> version -> build-macos, build-linux and build-windows at the same time -> release
 #
 # The first three run on Linux, so that a mistake is found before the expensive computers start. The
-# Mac and Windows test again, for the code that only they compile, but don't lint. As in the original
-# Kap, the Mac makes Kap-x64.dmg and Kap-arm64.dmg.
+# Mac and Windows lint and test again, for the code that only they compile. As in the original Kap,
+# the Mac makes Kap-x64.dmg and Kap-arm64.dmg.
 #
 # The free plan has 30,000 credits a month. A Mac costs 200 of them per minute and Windows 40, so
 # the builds run on main only, and only when there is something to release. Every push is linted and
 # tested.
-# Linting and testing on Linux are skipped for files that have already passed. After a change of the
-# computers or the tools in this file, raise the number in "passed-v1" to run them again.
+# Linting and testing are skipped for files that have already passed on that system. After a change of
+# the computers or the tools in this file, raise the number in "passed-v1" to run them again.
 # For changes that need no build at all, put [skip ci] in the commit message.
 #
 # Releases need a context named kap-gpui-release with a GITHUB_TOKEN that may write the contents of
@@ -48,8 +48,8 @@ commands:
       - run:
           name: Stop unless there is something to release
           command: if [ ! -s next-version ]; then circleci-agent step halt; fi
-  stop-if-passed:
-    description: Ends the job here if it has already passed with the same files
+  find-earlier-pass:
+    description: Finds out whether the same files have already passed in this job
     steps:
       - run:
           name: Make a checksum of the files
@@ -61,6 +61,9 @@ commands:
       - restore_cache:
           name: Look for an earlier pass
           keys: ['passed-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/source-key" }}']
+  stop-if-passed:
+    steps:
+      - find-earlier-pass
       - run:
           name: Stop if these files have already passed
           command: if [ -e target/passed ]; then cat target/passed; circleci-agent step halt; fi
@@ -189,25 +192,31 @@ commands:
       test: { type: boolean, default: true }
       run: { type: string, default: "" }
     steps:
+      - run:
+          name: Choose the compiled code
+          command: |
+            cp target/rust-key target/check-key
+            # Then none is needed. Under another name, the large cache isn't downloaded or replaced.
+            if [ -e target/passed ]; then cat target/passed; echo none >>target/check-key; fi
       - restore_cache:
           name: Restore the compiled code
-          keys: ['check-v2-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}']
+          keys: ['check-v2-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/check-key" }}']
       - when:
           condition: << parameters.lint >>
           steps:
             - run:
                 name: Lint
                 no_output_timeout: 30m
-                command: cargo clippy --workspace --all-targets --locked -- -D warnings
+                command: if [ ! -e target/passed ]; then cargo clippy --workspace --all-targets --locked -- -D warnings; fi
       - when:
           condition: << parameters.test >>
           steps:
             - run:
                 name: Compile the tests
                 no_output_timeout: 30m
-                command: cargo test --workspace --locked --no-run
+                command: if [ ! -e target/passed ]; then cargo test --workspace --locked --no-run; fi
       - save_cache:
-          key: 'check-v2-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}'
+          key: 'check-v2-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/check-key" }}'
           paths: [~/.cargo/registry/cache, ~/.cargo/registry/index, ~/.cargo/git/db, target/debug]
       - when:
           condition: << parameters.test >>
@@ -215,7 +224,7 @@ commands:
             - run:
                 name: Test
                 no_output_timeout: 30m
-                command: << parameters.run >> cargo test --workspace --locked
+                command: if [ ! -e target/passed ]; then << parameters.run >> cargo test --workspace --locked; fi
   package:
     parameters:
       targets: { type: string }
@@ -305,7 +314,9 @@ jobs:
             brew install cmake ninja pkgconf nasm
           apple: true
           cache: build-macos
-      - check: { lint: false }
+      - find-earlier-pass
+      - check
+      - remember-pass
       - package: { targets: aarch64-apple-darwin x86_64-apple-darwin }
       - run: mv packages/*-x86_64.dmg packages/Kap-x64.dmg
       - run: mv packages/*-aarch64.dmg packages/Kap-arm64.dmg
@@ -341,7 +352,9 @@ jobs:
             choco install msys2 -y --no-progress
             MSYSTEM=UCRT64 /c/tools/msys64/usr/bin/bash.exe -lc 'pacman -S --needed --noconfirm \
               git curl make diffutils perl mingw-w64-ucrt-x86_64-{gcc,clang,cmake,ninja,nasm,pkgconf}'
-      - check: { lint: false }
+      - find-earlier-pass
+      - check
+      - remember-pass
       - package: { targets: x86_64-pc-windows-msvc }
       - store_artifacts: { path: packages }
 
