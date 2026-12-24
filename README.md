@@ -29,6 +29,17 @@ None of them deletes your recordings. The app is called `Kap.app`, like the orig
 
 The builds are not notarized by Apple. When macOS refuses to open Kap, go to **System Settings → Privacy & Security** and choose **Open Anyway**. After an update, macOS can ask for the screen recording permission again.
 
+### Windows with Scoop
+
+You need Windows 10 or later and [Scoop](https://scoop.sh).
+
+```powershell
+scoop bucket add dalisoft https://github.com/dalisoft/scoop-bucket
+scoop install dalisoft/kap-gpui
+```
+
+To update Kap, quit it from its tray icon and run `scoop update` and then `scoop update kap-gpui`. To remove it, run `scoop uninstall kap-gpui`, which keeps your settings and recordings.
+
 ### Download
 
 The packages for all systems are on the [releases](https://github.com/dalisoft/kap-gpui/releases) page. Take the one for your computer from the table below.
