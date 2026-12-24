@@ -9,6 +9,8 @@
 # The free plan has 30,000 credits a month. A Mac costs 200 of them per minute and Windows 40, so
 # the builds run on main only, and only when there is something to release. Every push is linted and
 # tested.
+# Linting and testing on Linux are skipped for files that have already passed. After a change of the
+# computers or the tools in this file, raise the number in "passed-v1" to run them again.
 # For changes that need no build at all, put [skip ci] in the commit message.
 #
 # Releases need a context named kap-gpui-release with a GITHUB_TOKEN that may write the contents of
@@ -46,6 +48,30 @@ commands:
       - run:
           name: Stop unless there is something to release
           command: if [ ! -s next-version ]; then circleci-agent step halt; fi
+  stop-if-passed:
+    description: Ends the job here if it has already passed with the same files
+    steps:
+      - run:
+          name: Make a checksum of the files
+          command: |
+            mkdir -p target
+            # Git knows the checksum of every file and folder. These don't change the result.
+            git ls-tree HEAD | grep -vE $'\t(\.circleci|\.github|\.editorconfig|docs|media|[^/]*\.md)$' >target/source-key
+            cat target/source-key
+      - restore_cache:
+          name: Look for an earlier pass
+          keys: ['passed-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/source-key" }}']
+      - run:
+          name: Stop if these files have already passed
+          command: if [ -e target/passed ]; then cat target/passed; circleci-agent step halt; fi
+  remember-pass:
+    steps:
+      - run:
+          name: Remember that these files have passed
+          command: echo "Passed in $CIRCLE_BUILD_URL" >target/passed
+      - save_cache:
+          key: 'passed-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/source-key" }}'
+          paths: [target/passed]
   linux-libraries:
     steps:
       - run:
@@ -247,20 +273,24 @@ jobs:
           name: Check the commit messages
           command: |
             if [ "$CIRCLE_BRANCH" != main ]; then scripts/check-commits.sh origin/main..HEAD; fi
+      - stop-if-passed
       - linux-libraries
       - install-rust
       - run:
           name: Check the format
           command: cargo fmt --all --check
       - check: { test: false }
+      - remember-pass
 
   test:
     <<: *linux
     steps:
       - checkout
+      - stop-if-passed
       - linux-libraries
       - set-up: { packages: *linux-packages }
       - check: { lint: false, run: xvfb-run -a }
+      - remember-pass
 
   build-macos:
     macos: { xcode: "26.6" }
