@@ -344,8 +344,8 @@ jobs:
 
   build-linux-arm64:
     machine: { image: "ubuntu-2204:current" }
-    # 12 credits a minute.
-    resource_class: arm.large.gen2
+    # 20 credits a minute. The second generation costs 12, but doesn't have this Ubuntu.
+    resource_class: arm.large
     steps:
       - checkout
       - halt-without-release
