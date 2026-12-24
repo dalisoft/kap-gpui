@@ -182,6 +182,11 @@ commands:
           command: |
             export KAP_CACHE_DIR="$PWD/target/kap-tools"
             echo "export KAP_CACHE_DIR='$KAP_CACHE_DIR'" >>"$BASH_ENV"
+            # With a complete cache, the files are only copied, and the shell for the build isn't installed.
+            if [ -e target/kap-tools/complete ]; then
+              bash scripts/fetch-tools.sh target/tools/<< parameters.arch >> "" << parameters.arch >>
+              exit
+            fi
             # Before the long build, make sure that its result will arrive in the folder that is cached.
             mkdir -p target/kap-tools
             << parameters.shell >> -c 'echo "The cache is $KAP_CACHE_DIR in $PWD"; touch "$KAP_CACHE_DIR/test"'
