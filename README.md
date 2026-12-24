@@ -29,6 +29,16 @@ None of them deletes your recordings. The app is called `Kap.app`, like the orig
 
 The builds are not notarized by Apple. When macOS refuses to open Kap, go to **System Settings → Privacy & Security** and choose **Open Anyway**. After an update, macOS can ask for the screen recording permission again.
 
+### Windows with winget
+
+**Not available yet:** Microsoft is still reviewing the package in [microsoft/winget-pkgs#515972](https://github.com/microsoft/winget-pkgs/pull/515972). Once it is accepted, this will install Kap on Windows 10 or later:
+
+```powershell
+winget install dalisoft.Kap-GPUI
+```
+
+Until then, use Scoop or the setup file below.
+
 ### Windows with Scoop
 
 You need Windows 10 or later and [Scoop](https://scoop.sh).
