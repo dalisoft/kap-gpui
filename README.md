@@ -83,7 +83,9 @@ This is a pre-release. macOS on Apple silicon is tested the most. Recording on L
 
 ## Get Kap
 
-Download the latest build from the [releases](https://github.com/dalisoft/kap-gpui/releases):
+Kap is free for everyone, without an account, watermarks or time limits. Download the latest build from the [releases](https://github.com/dalisoft/kap-gpui/releases).
+
+### Supported platforms
 
 | System | File |
 | --- | --- |
@@ -92,6 +94,9 @@ Download the latest build from the [releases](https://github.com/dalisoft/kap-gp
 | Linux x86-64 | `Kap-…-linux-x86_64.deb` or `.tar.gz` |
 | Linux ARM64 | `Kap-…-linux-aarch64.deb` or `.tar.gz` |
 | Windows x86-64 | `Kap-…-windows-x86_64.zip` |
+| Windows ARM64 | Not available yet: **limited by CI** |
+
+**Limited by CI** means that the free build service of this project has no such computer, so a package could be neither built there nor tested. If you'd like to see it, you can [support the project](https://github.com/sponsors/dalisoft). That helps to pay for more and faster build computers.
 
 The builds are not notarized by Apple. When macOS refuses to open Kap, go to **System Settings → Privacy & Security** and choose **Open Anyway**. After an update, macOS can ask for the screen recording permission again.
 
