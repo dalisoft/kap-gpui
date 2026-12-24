@@ -190,6 +190,20 @@ fn seconds(value: &Option<String>) -> Option<f64> {
     positive(value.as_ref()?.parse().ok()?)
 }
 
+/// Screen recordings leave out frames in which nothing changed, so their average is below the rate
+/// they were made with. `nominal` is FFmpeg's guess of that rate from the times of the frames.
+fn frame_rate(average: Option<f64>, nominal: Option<f64>) -> f64 {
+    let Some(average) = average else {
+        return nominal.unwrap_or(0.0);
+    };
+    nominal
+        // Irregular times give rates like 12000.
+        .filter(|nominal| (average..=120.0).contains(nominal))
+        // Interlaced video can count every frame twice.
+        .filter(|nominal| (average * 2.0 / nominal - 1.0).abs() > 0.005)
+        .unwrap_or(average)
+}
+
 /// `duration` is 0 when the file does not state one; `fps` is 0 when it is unknown.
 fn parse(json: &str) -> Result<VideoInfo> {
     let output: Output = serde_json::from_str(json)?;
@@ -216,9 +230,7 @@ fn parse(json: &str) -> Result<VideoInfo> {
     Ok(VideoInfo {
         width,
         height,
-        fps: ratio(&video.avg_frame_rate)
-            .or_else(|| ratio(&video.r_frame_rate))
-            .unwrap_or(0.0),
+        fps: frame_rate(ratio(&video.avg_frame_rate), ratio(&video.r_frame_rate)),
         duration: seconds(&output.format.duration)
             .or_else(|| seconds(&video.duration))
             .unwrap_or(0.0),
@@ -351,6 +363,18 @@ mod tests {
     }
 
     #[test]
+    fn recordings_with_skipped_frames_keep_their_rate() {
+        let rate = |average, nominal| frame_rate(Some(average), Some(nominal));
+        assert_eq!(rate(55200.0 / 1517.0, 60.0), 60.0);
+        assert_eq!(rate(21.3, 30.0), 30.0);
+        assert_eq!(rate(57.7, 12000.0), 57.7);
+        assert_eq!(rate(29.97, 59.94), 29.97);
+        assert_eq!(rate(25.0, 24.0), 25.0);
+        assert_eq!(frame_rate(None, Some(25.0)), 25.0);
+        assert_eq!(frame_rate(None, None), 0.0);
+    }
+
+    #[test]
     fn searches_in_order_and_respects_the_override() {
         let root = tempfile::tempdir().unwrap();
         let tool = |dir: &str| {
@@ -408,7 +432,7 @@ mod tests {
         let info = probe(&fixture("input@2x.mp4")).unwrap();
         assert_eq!((info.width, info.height), (3358, 1874));
         assert!((info.duration - 84.52).abs() < 0.01);
-        assert!((info.fps - 57.7).abs() < 0.1);
+        assert_eq!(info.fps, 60.0);
         assert!(info.has_audio && info.codec == "h264");
         assert!(!probe(&fixture("input.mp4")).unwrap().has_audio);
 

@@ -31,6 +31,8 @@ use kap_core::{CancelToken, ConversionOptions, EditService, Format, VideoInfo};
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 pub const HEIGHT: f32 = 48.;
+/// Until another rate was chosen for a format.
+const DEFAULT_FPS: u32 = 30;
 const ESTIMATE_DELAY: Duration = Duration::from_millis(500);
 const FPS_SAVE_DELAY: Duration = Duration::from_secs(1);
 const SLIDER_WIDTH: Pixels = px(144.);
@@ -1033,7 +1035,7 @@ impl Options {
 
 fn remembered_fps(format: Format, source_fps: f64, cx: &gpui::App) -> u32 {
     let remembered = state::settings(cx).fps_history.get(&format).copied();
-    clamp_fps(remembered.unwrap_or(60), source_fps)
+    clamp_fps(remembered.unwrap_or(DEFAULT_FPS), source_fps)
 }
 
 fn remember_fps(format: Format, fps: u32, cx: &mut gpui::App) {

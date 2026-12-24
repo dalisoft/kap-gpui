@@ -17,6 +17,7 @@ Don't change these without asking.
 | --- | --- |
 | Default format | H.265 |
 | Recording | 30 fps by default, 60 fps is optional |
+| Exporting | 30 fps until another rate is chosen for the format, also from a 60 fps recording |
 | Hardware encoding and decoding | Both on by default, as two separate switches in Preferences |
 | Apple hardware encoding | VideoToolbox at quality 50 |
 | Intel Macs | Hardware decoding, software encoding. FFmpeg has no quality mode for their encoders, and a fixed bitrate makes files several times larger |
