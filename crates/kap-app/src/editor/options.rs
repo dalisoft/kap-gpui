@@ -381,9 +381,14 @@ impl Options {
         if self.save_fps.take().is_some() {
             remember_fps(self.format, self.fps, cx);
         }
+        // An app that opens one kind of file may not open another.
+        let same_file = format.extension() == self.format.extension();
         self.format = format;
-        self.share_chosen = false;
-        self.share = self.remembered_share(cx);
+        self.share_chosen = self.share.is_available(format, self.catalog.read(cx))
+            && (same_file || !matches!(self.share, Share::OpenWith(_)));
+        if !self.share_chosen {
+            self.share = self.remembered_share(cx);
+        }
         self.update_mute(cx);
         let fps = remembered_fps(format, self.source_fps, cx);
         self.show_fps(fps, window, cx);
@@ -404,6 +409,7 @@ impl Options {
         }
     }
 
+    /// Never an app: as in Kap 3, opening the result in one is chosen for each export.
     fn remembered_share(&self, cx: &gpui::App) -> Share {
         let catalog = self.catalog.read(cx);
         state::settings(cx)
@@ -411,7 +417,7 @@ impl Options {
             .get(&self.format)
             .and_then(|id| Share::from_id(id))
             .into_iter()
-            .chain([self.share.clone()])
+            .filter(|share| !matches!(share, Share::OpenWith(_)))
             .find(|share| share.is_available(self.format, catalog))
             .unwrap_or_default()
     }
