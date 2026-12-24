@@ -2,7 +2,7 @@
 
 use kap_core::{CancelToken, Error, Result};
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
@@ -108,7 +108,7 @@ pub fn save_as(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o666));
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
     let mut temporary = builder.tempfile_in(dir).map_err(file_error)?;
     copy(source, temporary.as_file_mut(), cancel)?;
@@ -121,6 +121,7 @@ pub fn save_as(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn safe_names() {
