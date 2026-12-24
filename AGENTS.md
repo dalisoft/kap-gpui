@@ -28,6 +28,7 @@ Don't change these without asking.
 | Screen permission on macOS | The selection opens without it. Kap asks when recording starts, and stays open while the user grants it |
 | Apple silicon | Everything in the package runs natively, without Rosetta |
 | Plugins | Kap 3 plugins run in the built-in runtime (Oxc and a JavaScript engine), without Node.js or npm, and with limits on memory, output and time |
+| Windows on ARM64 | Not built. The README lists it as limited by CI, with a link to support the project |
 | FFmpeg | Kap's own small build, inside the app. It isn't downloaded later, taken from Homebrew or published as a release of its own |
 | Recordings | Readable only by the user who made them |
 
