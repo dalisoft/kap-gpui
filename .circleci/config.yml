@@ -432,20 +432,6 @@ jobs:
             gh release upload "v$next" packages/* --clobber
             gh release edit "v$next" --draft=false
 
-  homebrew:
-    macos: { xcode: "26.6" }
-    resource_class: m4pro.medium
-    steps:
-      - halt-without-release
-      - run:
-          name: Install the release with Homebrew and update the cask
-          command: |
-            export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-            export HOMEBREW_GITHUB_API_TOKEN=$GITHUB_TOKEN
-            command -v gh || brew install gh
-            git clone --depth 1 https://github.com/dalisoft/homebrew-tap.git tap
-            tap/.github/scripts/update-kap-gpui.sh
-
 workflows:
   build:
     jobs:
@@ -458,10 +444,5 @@ workflows:
       - build-windows: { requires: [version], filters: { branches: { only: main } } }
       - release:
           requires: [build-macos, build-linux, build-linux-arm64, build-windows]
-          context: kap-gpui-release
-          filters: { branches: { only: main } }
-      # Not a part of the release job, so that it can be repeated by itself.
-      - homebrew:
-          requires: [release]
           context: kap-gpui-release
           filters: { branches: { only: main } }
