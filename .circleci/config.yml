@@ -1,9 +1,9 @@
 # Lints, tests and packages Kap, and releases it from main.
 #
-# lint -> test -> version -> build-macos, build-linux and build-windows at the same time -> release
+# lint -> test -> version -> all of the build jobs at the same time -> release
 #
 # The first three run on Linux, so that a mistake is found before the expensive computers start. The
-# Mac and Windows lint and test again, for the code that only they compile. As in the original Kap,
+# Mac, Windows and ARM jobs test again, for the code that only they compile. As in the original Kap,
 # the Mac makes Kap-x64.dmg and Kap-arm64.dmg.
 #
 # The free plan has 30,000 credits a month. A Mac costs 200 of them per minute and Windows 40, so
@@ -129,6 +129,7 @@ commands:
       # Runs the build of ffmpeg, which on Windows needs the shell of MSYS2.
       shell: { type: string, default: bash }
       packages: { type: string }
+      arch: { type: string, default: x86_64 }
       # Whether this is an Apple silicon Mac, which builds for Intel too.
       apple: { type: boolean, default: false }
     steps:
@@ -152,12 +153,12 @@ commands:
             - save_cache:
                 key: 'tools-v2-<< parameters.cache >>-aarch64-{{ checksum "target/tools-key" }}'
                 paths: [target/kap-tools]
-      - get-tools: { arch: x86_64, shell: << parameters.shell >> }
+      - get-tools: { arch: << parameters.arch >>, shell: << parameters.shell >> }
       - run:
           name: Use ffmpeg and gifsicle in the tests
           command: |
             touch target/kap-tools/complete
-            cd target/tools/$(if << parameters.apple >>; then echo aarch64; else echo x86_64; fi)
+            cd target/tools/$(if << parameters.apple >>; then echo aarch64; else echo << parameters.arch >>; fi)
             dir=$PWD
             if [ -n "<< parameters.exe >>" ]; then dir=$(cygpath -m "$PWD"); fi
             {
@@ -253,6 +254,7 @@ commands:
             - target/aarch64-apple-darwin
             - target/x86_64-apple-darwin
             - target/x86_64-unknown-linux-gnu
+            - target/aarch64-unknown-linux-gnu
             - target/x86_64-pc-windows-msvc
       - persist_to_workspace: { root: ., paths: [packages] }
 
@@ -340,6 +342,21 @@ jobs:
       - package: { targets: x86_64-unknown-linux-gnu }
       - store_artifacts: { path: packages }
 
+  build-linux-arm64:
+    machine: { image: "ubuntu-2204:current" }
+    # 12 credits a minute.
+    resource_class: arm.large.gen2
+    steps:
+      - checkout
+      - halt-without-release
+      - linux-libraries
+      - set-up: { packages: *linux-packages, arch: aarch64, cache: build-linux-arm64 }
+      - find-earlier-pass
+      - check: { lint: false, run: xvfb-run -a }
+      - remember-pass
+      - package: { targets: aarch64-unknown-linux-gnu }
+      - store_artifacts: { path: packages }
+
   build-windows:
     machine: { image: "windows-server-2022-gui:current" }
     resource_class: windows.medium
@@ -403,8 +420,9 @@ workflows:
       - version: { requires: [test], filters: { branches: { only: main } } }
       - build-macos: { requires: [version], filters: { branches: { only: main } } }
       - build-linux: { requires: [version], filters: { branches: { only: main } } }
+      - build-linux-arm64: { requires: [version], filters: { branches: { only: main } } }
       - build-windows: { requires: [version], filters: { branches: { only: main } } }
       - release:
-          requires: [build-macos, build-linux, build-windows]
+          requires: [build-macos, build-linux, build-linux-arm64, build-windows]
           context: kap-gpui-release
           filters: { branches: { only: main } }
