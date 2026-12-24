@@ -50,6 +50,17 @@ impl Dimensions {
         f64::from(self.width.max(1)) / f64::from(self.height.max(1))
     }
 
+    /// The size to export at until another one is chosen. Kap 3 couldn't record more than
+    /// 4096 x 2304, so anything larger becomes 4K. Displays slightly above 4K's height stay sharp.
+    pub fn default_export(self) -> Self {
+        let (long, short) = (self.width.max(self.height), self.width.min(self.height));
+        if long <= 4096 && short <= 2304 {
+            return self;
+        }
+        let scale = (3840. / f64::from(long)).min(2160. / f64::from(short));
+        self.with_width((f64::from(self.width) * scale).round() as u32)
+    }
+
     /// Largest size with this ratio inside the box, never larger than the source and always even,
     /// for decoding at display size.
     pub fn fit(self, max_width: u32, max_height: u32) -> Self {
@@ -134,6 +145,21 @@ mod tests {
         );
         for percent in PERCENTAGES {
             assert_eq!(HD.percent_of(HD.percent(percent)), percent);
+        }
+    }
+
+    #[test]
+    fn exports_are_4k_at_most() {
+        let export = |width, height| {
+            let size = Dimensions { width, height }.default_export();
+            (size.width, size.height)
+        };
+        assert_eq!(export(5120, 2880), (3840, 2160));
+        assert_eq!(export(6016, 3384), (3840, 2160));
+        assert_eq!(export(2880, 5120), (2160, 3840));
+        assert_eq!(export(5120, 2160), (3840, 1620));
+        for size in [(4096, 2304), (3456, 2234), (3840, 2160), (640, 480)] {
+            assert_eq!(export(size.0, size.1), size);
         }
     }
 

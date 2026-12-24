@@ -174,13 +174,14 @@ impl Options {
             width: info.width,
             height: info.height,
         };
+        let size = source.default_export();
         let format = state::settings(cx).last_format;
         let fps = remembered_fps(format, info.fps, cx);
         let input = |value: u32, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).default_value(value.to_string()))
         };
-        let width_input = input(source.width, window, cx);
-        let height_input = input(source.height, window, cx);
+        let width_input = input(size.width, window, cx);
+        let height_input = input(size.height, window, cx);
         let fps_input = input(fps, window, cx);
         for input in [&width_input, &height_input, &fps_input] {
             cx.subscribe_in(input, window, Self::on_input).detach();
@@ -203,7 +204,7 @@ impl Options {
             title,
             source,
             source_fps: info.fps,
-            size: source,
+            size,
             fps,
             format,
             share: Share::default(),
