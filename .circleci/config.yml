@@ -16,7 +16,6 @@
 # Releases need a context named kap-gpui-release with
 # - GITHUB_TOKEN, which may write the contents of this repository
 # - CHOCO_API_KEY, the key of an account at community.chocolatey.org
-# - CIRCLE_API_TOKEN, a personal token of CircleCI. Without it, the other builds go on after one failed.
 version: 2.1
 
 x-env: &env
@@ -403,21 +402,6 @@ jobs:
             done
       - store_artifacts: { path: packages }
 
-  # CircleCI lets the other builds go on after one failed, though nothing can be released then.
-  stop:
-    docker: [{ image: cimg/base:current }]
-    resource_class: small
-    steps:
-      - run:
-          name: Cancel the other builds
-          command: |
-            if [ -z "${CIRCLE_API_TOKEN:-}" ]; then
-              echo "The context has no CIRCLE_API_TOKEN, so the other builds go on. Nothing is released."
-              exit
-            fi
-            curl -fsS --request POST --header "Circle-Token: $CIRCLE_API_TOKEN" \
-              "https://circleci.com/api/v2/workflow/$CIRCLE_WORKFLOW_ID/cancel"
-
   release:
     docker: [{ image: cimg/base:current }]
     environment: *env
@@ -481,11 +465,6 @@ workflows:
       - build-linux: { requires: [version], filters: { branches: { only: main } } }
       - build-linux-arm64: { requires: [version], filters: { branches: { only: main } } }
       - build-windows: { requires: [version], filters: { branches: { only: main } } }
-      # A job of its own for each, so that the builds, which run code of others, don't get the tokens.
-      - stop: { name: stop-after-macos, requires: [{ build-macos: [failed] }], context: kap-gpui-release }
-      - stop: { name: stop-after-linux, requires: [{ build-linux: [failed] }], context: kap-gpui-release }
-      - stop: { name: stop-after-linux-arm64, requires: [{ build-linux-arm64: [failed] }], context: kap-gpui-release }
-      - stop: { name: stop-after-windows, requires: [{ build-windows: [failed] }], context: kap-gpui-release }
       - release:
           requires: [build-macos, build-linux, build-linux-arm64, build-windows]
           context: kap-gpui-release
