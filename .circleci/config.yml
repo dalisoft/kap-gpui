@@ -13,9 +13,10 @@
 # the computers or the tools in this file, raise the number in "passed-v1" to run them again.
 # For changes that need no build at all, put [skip ci] in the commit message.
 #
-# Releases need a context named kap-gpui-release with a GITHUB_TOKEN that may write the contents of
-# this repository. With a CIRCLE_API_TOKEN too, a personal token of CircleCI, a failed build stops the
-# other ones.
+# Releases need a context named kap-gpui-release with
+# - GITHUB_TOKEN, which may write the contents of this repository
+# - CHOCO_API_KEY, the key of an account at community.chocolatey.org
+# - CIRCLE_API_TOKEN, a personal token of CircleCI. Without it, the other builds go on after one failed.
 version: 2.1
 
 x-env: &env
@@ -458,6 +459,18 @@ jobs:
             gh release upload "v$next" packages/* --clobber
             gh release edit "v$next" --draft=false
 
+  # Every version waits for a moderator there.
+  chocolatey:
+    machine: { image: "windows-server-2022-gui:current" }
+    resource_class: windows.medium
+    shell: bash.exe --login -eo pipefail
+    steps:
+      - checkout
+      - halt-without-release
+      - run:
+          name: Try the Chocolatey package and send it
+          command: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/chocolatey.ps1 -Version "$(cat next-version)" -Push
+
 workflows:
   build:
     jobs:
@@ -475,5 +488,9 @@ workflows:
       - stop: { name: stop-after-windows, requires: [{ build-windows: [failed] }], context: kap-gpui-release }
       - release:
           requires: [build-macos, build-linux, build-linux-arm64, build-windows]
+          context: kap-gpui-release
+          filters: { branches: { only: main } }
+      - chocolatey:
+          requires: [release]
           context: kap-gpui-release
           filters: { branches: { only: main } }

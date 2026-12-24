@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>kap-gpui</id>
+    <version>__VERSION__</version>
+    <title>Kap GPUI</title>
+    <authors>Davlatjon Shavkatov, Wulkano</authors>
+    <owners>dalisoft</owners>
+    <projectUrl>https://github.com/dalisoft/kap-gpui</projectUrl>
+    <packageSourceUrl>https://github.com/dalisoft/kap-gpui/tree/main/packaging/chocolatey</packageSourceUrl>
+    <projectSourceUrl>https://github.com/dalisoft/kap-gpui/tree/v__VERSION__</projectSourceUrl>
+    <docsUrl>https://github.com/dalisoft/kap-gpui#how-to-use-kap</docsUrl>
+    <bugTrackerUrl>https://github.com/dalisoft/kap-gpui/issues</bugTrackerUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/dalisoft/kap-gpui@v__VERSION__/packaging/kap.png</iconUrl>
+    <licenseUrl>https://github.com/dalisoft/kap-gpui/blob/v__VERSION__/LICENSE.md</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <copyright>Wulkano, Davlatjon Shavkatov</copyright>
+    <releaseNotes>https://github.com/dalisoft/kap-gpui/releases/tag/v__VERSION__</releaseNotes>
+    <tags>kap kap-gpui screen-recorder screen-capture gif video foss</tags>
+    <summary>Screen recorder, the Rust and GPUI rewrite of Kap</summary>
+    <description><![CDATA[Kap GPUI records your screen and exports it as H.265, H.264, AV1, WebM, GIF or APNG, with hardware encoding on graphics cards that support it.
+
+It is a fork of [Kap](https://github.com/wulkano/Kap) by Wulkano, rewritten from Electron to Rust and GPUI. It is not an official Kap release.
+
+Kap starts in the tray. Click its icon to select what to record.
+
+### Notes
+
+- It needs Windows 10 or later, 64-bit.
+- Kap is installed for the current user only.
+- An update closes a running Kap.
+- Removing the package keeps your settings and recordings.]]></description>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>
