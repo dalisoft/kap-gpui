@@ -631,10 +631,29 @@ fn quit_now(cx: &mut App) {
     stop(cx);
 }
 
+/// The version of Kap that last asked for access. The system may take an update for another app.
+const ASKED_KEY: &str = "askedForScreen";
+
+/// Returns whether this version had asked for access before.
+fn remember_asking(cx: &mut App) -> bool {
+    let version = env!("CARGO_PKG_VERSION");
+    let asked = state::settings(cx)
+        .extra
+        .get(ASKED_KEY)
+        .is_some_and(|asked| asked == version);
+    if !asked {
+        state::update_settings(cx, |settings| {
+            settings.extra.insert(ASKED_KEY.into(), version.into());
+        });
+    }
+    asked
+}
+
 /// Dismisses the overlay, which would cover the system's dialogs, and brings it back once access
 /// was granted.
 fn wait_for_permission(cx: &mut App) {
     cropper::close(cx);
+    let asked_before = remember_asking(cx);
     let recorder = Recorder::global(cx);
     let backend = recorder.read(cx).backend.clone();
     let wait = cx.spawn(async move |cx| {
@@ -647,20 +666,10 @@ fn wait_for_permission(cx: &mut App) {
         if asked == Permission::Granted {
             return cx.update(cropper::open);
         }
-        let opened = cx
-            .background_spawn({
-                let backend = backend.clone();
-                async move { backend.open_permission_settings() }
-            })
-            .await;
-        if let Err(error) = opened {
-            cx.update(|cx| {
-                dialog::error(
-                    "Kap needs permission to record the screen.",
-                    format!("Allow it in the system's privacy settings, then try again.\n{error}"),
-                    cx,
-                );
-            });
+        // The first time, the system asks. Its dialog leads to the settings and adds Kap there, so
+        // opening them now would show a list without Kap.
+        if asked_before && !open_permission_settings(backend.clone(), cx).await {
+            return;
         }
         for _ in 0..120 {
             cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -675,6 +684,36 @@ fn wait_for_permission(cx: &mut App) {
         log::info!("Stopped waiting for the screen recording permission");
     });
     recorder.update(cx, |recorder, _| recorder.permission_wait = Some(wait));
+}
+
+/// Offers the system's settings, as Kap 3 did. Returns whether the user wants to go there.
+async fn open_permission_settings(backend: Arc<dyn Backend>, cx: &mut AsyncApp) -> bool {
+    let answer = cx.update(|cx| {
+        dialog::ask(
+            "Kap cannot record the screen.",
+            "Kap requires screen capture access to be able to record the screen. You can grant \
+             this in the System Settings. If Kap isn't in the list there, add it with the + \
+             button below the list.",
+            &["Cancel", "Open System Settings"],
+            cx,
+        )
+    });
+    if answer.await != Some(1) {
+        return false;
+    }
+    let opened = cx
+        .background_spawn(async move { backend.open_permission_settings() })
+        .await;
+    if let Err(error) = opened {
+        cx.update(|cx| {
+            dialog::error(
+                "Kap needs permission to record the screen.",
+                format!("Allow it in the system's privacy settings, then try again.\n{error}"),
+                cx,
+            );
+        });
+    }
+    true
 }
 
 /// The user moved on, so granting access later must not open the cropper by surprise.
@@ -924,6 +963,19 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.update(|cx| cropper::is_open(cx)));
         assert_eq!(count(&fake.started), 0, "recording needs another press");
+    }
+
+    #[gpui::test]
+    fn offers_the_settings_when_access_is_still_missing(cx: &mut TestAppContext) {
+        let fake = setup(cx);
+        fake.denied.store(true, Ordering::SeqCst);
+        cx.update(|cx| start(Target::default(), cx));
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty(), "the system asks");
+        cx.update(|cx| start(Target::default(), cx));
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1, "Kap asks");
+        assert_eq!((count(&fake.asked), count(&fake.started)), (2, 0));
     }
 
     #[test]
