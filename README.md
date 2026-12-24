@@ -90,6 +90,7 @@ Download the latest build from the [releases](https://github.com/dalisoft/kap-gp
 | macOS 13 or later, Apple silicon | `Kap-arm64.dmg` |
 | macOS 13 or later, Intel | `Kap-x64.dmg` |
 | Linux x86-64 | `Kap-…-linux-x86_64.deb` or `.tar.gz` |
+| Linux ARM64 | `Kap-…-linux-aarch64.deb` or `.tar.gz` |
 | Windows x86-64 | `Kap-…-windows-x86_64.zip` |
 
 The builds are not notarized by Apple. When macOS refuses to open Kap, go to **System Settings → Privacy & Security** and choose **Open Anyway**. After an update, macOS can ask for the screen recording permission again.
