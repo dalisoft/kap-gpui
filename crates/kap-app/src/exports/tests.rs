@@ -12,19 +12,18 @@ fn setup(engine: FakeEngine, cx: &mut TestAppContext) -> (Arc<FakeEngine>, Entit
         cx.set_app_identity("test", "Kap");
         gpui_component::init(cx);
         state::init_for_test(cx);
-        let dir = cx.global::<state::TestFolder>().0.path().join("Kaptures");
-        state::update_settings(cx, |settings| settings.kaptures_dir = dir);
         set_engine(engine.clone(), cx);
         manager(cx).unwrap()
     });
     (engine, manager)
 }
 
-fn request(title: &str) -> ExportRequest {
+fn request(title: &str, cx: &App) -> ExportRequest {
+    let folder = cx.global::<state::TestFolder>().0.path();
     ExportRequest {
         title: title.into(),
         options: options(std::path::Path::new("missing.mp4")),
-        target: Target::SaveToDisk,
+        target: Target::SaveToDisk(folder.join(format!("{title}.gif"))),
     }
 }
 
@@ -33,7 +32,7 @@ fn exports_finish_after_their_window_closed(cx: &mut TestAppContext) {
     let (engine, manager) = setup(FakeEngine::default(), cx);
     cx.update(open);
     cx.run_until_parked();
-    let ids = cx.update(|cx| ["One", "Two"].map(|title| add(request(title), cx).unwrap()));
+    let ids = cx.update(|cx| ["One", "Two"].map(|title| add(request(title, cx), cx).unwrap()));
     assert!(cx.update(|cx| has_running(cx)));
     let window = cx.windows()[0];
     window
@@ -59,7 +58,7 @@ fn exports_finish_after_their_window_closed(cx: &mut TestAppContext) {
 fn canceled_export_can_be_retried(cx: &mut TestAppContext) {
     let (_, manager) = setup(FakeEngine::default(), cx);
     let id = cx.update(|cx| {
-        let id = add(request("One"), cx).unwrap();
+        let id = add(request("One", cx), cx).unwrap();
         manager.update(cx, |manager, cx| manager.cancel(id, cx));
         id
     });
@@ -82,7 +81,7 @@ fn failure_keeps_its_details_and_is_drawn(cx: &mut TestAppContext) {
     let (_, manager) = setup(engine, cx);
     let id = cx.update(|cx| {
         open(cx);
-        add(request("One"), cx).unwrap()
+        add(request("One", cx), cx).unwrap()
     });
     cx.run_until_parked();
     cx.update(|cx| {

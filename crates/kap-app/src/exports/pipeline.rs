@@ -133,7 +133,7 @@ impl Job {
         }
         let dir = self.dir.path().join(format.id());
         std::fs::create_dir_all(&dir)?;
-        let output = dir.join(save::candidate(&self.request.title, format.extension(), 0));
+        let output = dir.join(save::with_title(&self.request.title, format.extension()));
         self.engine.convert(self, &options, &output)
     }
 
@@ -195,22 +195,7 @@ impl Job {
         let title = &self.request.title;
         let mut is_saved = false;
         let file = match &self.request.target {
-            Target::SaveToDisk => {
-                let source = self.file(format)?;
-                let file = save::save_unique(
-                    &source,
-                    &self.settings.kaptures_dir,
-                    title,
-                    format.extension(),
-                    &self.cancel,
-                )?;
-                if self.cancel.is_canceled() {
-                    let _ = std::fs::remove_file(&file);
-                }
-                is_saved = true;
-                file
-            }
-            Target::SaveAs(path) => {
+            Target::SaveToDisk(path) => {
                 let source = self.file(format)?;
                 is_saved = true;
                 save::save_as(&source, path, &self.request.options.input, &self.cancel)?
@@ -369,10 +354,7 @@ pub mod tests {
                 options,
                 target,
             },
-            settings: Settings {
-                kaptures_dir: out.join("Kaptures"),
-                ..Default::default()
-            },
+            settings: Settings::default(),
             cancel: CancelToken::new(),
             dir: Arc::new(tempfile::tempdir().unwrap()),
             engine,
@@ -385,12 +367,18 @@ pub mod tests {
     fn edits_before_converting() {
         let out = tempfile::tempdir().unwrap();
         let engine = Arc::new(FakeEngine::default());
-        let output = job(engine.clone(), Target::SaveToDisk, true, out.path())
-            .run()
-            .unwrap();
+        let path = out.path().join("Picked.gif");
+        let output = job(
+            engine.clone(),
+            Target::SaveToDisk(path.clone()),
+            true,
+            out.path(),
+        )
+        .run()
+        .unwrap();
         assert!(output.is_saved);
         assert_eq!(output.bytes, 5);
-        assert_eq!(output.file, out.path().join("Kaptures/My clip.gif"));
+        assert_eq!(output.file, path);
         assert_eq!(
             engine.calls(),
             [
@@ -434,10 +422,12 @@ pub mod tests {
     fn canceled_job_saves_nothing() {
         let out = tempfile::tempdir().unwrap();
         let engine = Arc::new(FakeEngine::default());
-        let job = job(engine.clone(), Target::SaveToDisk, false, out.path());
+        let path = out.path().join("Picked.gif");
+        let target = Target::SaveToDisk(path.clone());
+        let job = job(engine.clone(), target, false, out.path());
         job.cancel.cancel();
         assert!(job.run().unwrap_err().is_canceled());
         assert!(engine.calls().is_empty());
-        assert!(!out.path().join("Kaptures").exists());
+        assert!(!path.exists());
     }
 }

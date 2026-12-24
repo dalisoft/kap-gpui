@@ -17,10 +17,8 @@ pub use queue::ExportId;
 /// What happens with a converted file.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
-    /// Into the Kaptures folder under a free name.
-    SaveToDisk,
     /// To a path the user picked, replacing what is there.
-    SaveAs(PathBuf),
+    SaveToDisk(PathBuf),
     /// `None` leaves the choice of the application to the system.
     OpenWith(Option<OpenApp>),
     Copy,

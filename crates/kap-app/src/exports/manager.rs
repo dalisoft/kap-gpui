@@ -33,10 +33,9 @@ impl Export {
             .and_then(|output| output.file.file_name())
             .map_or_else(
                 || {
-                    super::save::candidate(
+                    super::save::with_title(
                         &self.request.title,
                         self.request.options.format.extension(),
-                        0,
                     )
                 },
                 |name| name.to_string_lossy().into_owned(),

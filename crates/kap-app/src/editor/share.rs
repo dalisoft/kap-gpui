@@ -13,9 +13,8 @@ use kap_core::Format;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Share {
     #[default]
-    SaveToDisk,
     /// Asks for a file name when converting.
-    SaveAs,
+    SaveToDisk,
     /// `None` leaves the choice to the system.
     OpenWith(Option<OpenApp>),
     Copy,
@@ -30,7 +29,6 @@ impl Share {
     pub fn id(&self) -> String {
         match self {
             Self::SaveToDisk => "_saveToDisk/Save to Disk".into(),
-            Self::SaveAs => "_saveToDisk/Save As".into(),
             Self::OpenWith(_) => "_openWith/Open With".into(),
             Self::Copy => "_copyToClipboard/Copy to Clipboard".into(),
             Self::Plugin { plugin, service } => service_id(plugin, service),
@@ -39,12 +37,7 @@ impl Share {
 
     /// Unknown built-ins and malformed values give `None`.
     pub fn from_id(id: &str) -> Option<Self> {
-        for share in [
-            Self::SaveToDisk,
-            Self::SaveAs,
-            Self::OpenWith(None),
-            Self::Copy,
-        ] {
+        for share in [Self::SaveToDisk, Self::OpenWith(None), Self::Copy] {
             if share.id() == id {
                 return Some(share);
             }
@@ -59,7 +52,6 @@ impl Share {
     pub fn label(&self) -> SharedString {
         match self {
             Self::SaveToDisk => "Save to Disk".into(),
-            Self::SaveAs => "Save As…".into(),
             Self::OpenWith(Some(app)) => app.name.clone().into(),
             Self::OpenWith(None) if cfg!(windows) => "Open With…".into(),
             Self::OpenWith(None) => "Open in Default App".into(),
@@ -77,11 +69,10 @@ impl Share {
         }
     }
 
-    /// `None` for `SaveAs`, which still needs a path.
+    /// `None` for `SaveToDisk`, which still needs a path.
     pub fn target(&self) -> Option<Target> {
         Some(match self {
-            Self::SaveToDisk => Target::SaveToDisk,
-            Self::SaveAs => return None,
+            Self::SaveToDisk => return None,
             Self::OpenWith(app) => Target::OpenWith(app.clone()),
             Self::Copy => Target::Copy,
             Self::Plugin { plugin, service } => Target::Plugin {
@@ -100,7 +91,6 @@ mod tests {
     fn ids_round_trip() {
         for share in [
             Share::SaveToDisk,
-            Share::SaveAs,
             Share::OpenWith(None),
             Share::Copy,
             Share::Plugin {

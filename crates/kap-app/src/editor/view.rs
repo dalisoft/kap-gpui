@@ -422,8 +422,7 @@ impl Editor {
             .extension()
             .map_or("mp4".to_owned(), |ext| ext.to_string_lossy().into_owned());
         let dir = crate::state::settings(cx).kaptures_dir.clone();
-        let answer =
-            cx.prompt_for_new_path(&dir, Some(&save::candidate(&self.title, &extension, 0)));
+        let answer = cx.prompt_for_new_path(&dir, Some(&save::with_title(&self.title, &extension)));
         let source = self.file.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = match answer.await {

@@ -18,7 +18,7 @@ use crate::{
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, BoxShadow, Context, DispatchPhase, Entity,
-    EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    EventEmitter, FocusHandle, Focusable, Global, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Render, SharedString, Task, TextAlign, Window, anchored,
     canvas, deferred, div, point, prelude::*, px, rgb,
 };
@@ -96,6 +96,10 @@ pub enum Choose {
     Share(Share),
     GetPlugins,
 }
+
+/// Where the last export was saved since Kap started. The next save dialog begins there.
+struct LastFolder(PathBuf);
+impl Global for LastFolder {}
 
 pub enum OptionsEvent {
     /// The editor shows this export's progress.
@@ -515,14 +519,20 @@ impl Options {
 
     fn ask_and_convert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let extension = self.format.extension();
-        let dir = state::settings(cx).kaptures_dir.clone();
-        let name = save::candidate(&self.title, extension, 0);
+        let last = cx.try_global::<LastFolder>().map(|last| last.0.clone());
+        let kaptures = state::settings(cx).kaptures_dir.clone();
+        let name = save::with_title(&self.title, extension);
         self.asking = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let made = dir.clone();
-            let _ = cx
-                .background_spawn(async move { std::fs::create_dir_all(made) })
+            let dir = cx
+                .background_spawn(async move {
+                    last.filter(|dir| dir.is_dir()).unwrap_or_else(|| {
+                        // The dialog falls back to another folder when this one is missing.
+                        let _ = std::fs::create_dir_all(&kaptures);
+                        kaptures
+                    })
+                })
                 .await;
             let Ok(answer) = cx.update(|_, cx| cx.prompt_for_new_path(&dir, Some(&name))) else {
                 return;
@@ -534,11 +544,14 @@ impl Options {
                 match answer {
                     Ok(Ok(Some(path))) => {
                         let path = save::with_extension(path, extension);
+                        if let Some(folder) = path.parent() {
+                            cx.set_global(LastFolder(folder.into()));
+                        }
                         let title = path
                             .file_stem()
                             .map(|stem| stem.to_string_lossy().into_owned())
                             .unwrap_or_else(|| this.title.to_string());
-                        this.add_export(Target::SaveAs(path), title, cx);
+                        this.add_export(Target::SaveToDisk(path), title, cx);
                     }
                     Ok(Err(error)) => {
                         dialog::error("Could not open the save dialog.", error.to_string(), cx)
@@ -661,26 +674,10 @@ impl Options {
                 service: service.title.clone(),
             })
             .collect();
-        shares.extend([
-            Share::Copy,
-            Share::SaveToDisk,
-            Share::SaveAs,
-            Share::OpenWith(None),
-        ]);
+        shares.extend([Share::Copy, Share::SaveToDisk, Share::OpenWith(None)]);
         let last = state::settings(cx).share_history.get(&self.format);
-        let is_last = |share: &Share| {
-            // The two ways to save stay together.
-            let share = match share {
-                Share::SaveAs => &Share::SaveToDisk,
-                share => share,
-            };
-            let last = match last.and_then(|last| Share::from_id(last)) {
-                Some(Share::SaveAs) => Some(Share::SaveToDisk),
-                last => last,
-            };
-            last.as_ref() == Some(share)
-        };
-        shares.sort_by_key(|share| !is_last(share));
+        let last = last.and_then(|last| Share::from_id(last));
+        shares.sort_by_key(|share| last.as_ref() != Some(share));
         shares
     }
 
