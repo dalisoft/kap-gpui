@@ -304,17 +304,30 @@ fn cancel_stops_everything() {
 #[test]
 fn cancel_reaches_the_plugin() {
     let fixture = Fixture::new();
+    let cancel = CancelToken::new();
+    let (later, host) = (cancel.clone(), fixture.host.clone());
+    // A busy machine may need long to start the plugin.
+    std::thread::spawn(move || {
+        while host.calls().is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        later.cancel();
+    });
     let (result, _) = fixture.share_with(
         r#"
         const promise = new Promise(() => {});
         const request = context.request('http://127.0.0.1:9/', {retry: 5});
         request.catch(error => context.notify(`${error.name} ${error.isCanceled} ${context.isCanceled}`));
+        context.notify('Started');
         await new Promise(resolve => setTimeout(resolve, 10000));
         "#,
-        cancel_after(200),
+        cancel,
     );
     assert!(result.unwrap_err().is_canceled());
-    assert_eq!(fixture.host.calls(), ["notify test: CancelError true true"]);
+    assert_eq!(
+        fixture.host.calls(),
+        ["notify test: Started", "notify test: CancelError true true"]
+    );
 
     // The plugin cancels by itself.
     let fixture = Fixture::new();
