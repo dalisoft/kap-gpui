@@ -37,7 +37,7 @@ The builds are not notarized by Apple. When macOS refuses to open Kap, go to **S
 winget install dalisoft.Kap-GPUI
 ```
 
-Until then, use Scoop or the setup file below.
+Until then, use Scoop, Chocolatey or the setup file below.
 
 ### Windows with Scoop
 
@@ -52,11 +52,13 @@ To update Kap, quit it from its tray icon and run `scoop update` and then `scoop
 
 ### Windows with Chocolatey
 
-**Not available yet:** the [package](https://community.chocolatey.org/packages/kap-gpui) is waiting for the review of Chocolatey's moderators. Once it is approved, this will install Kap on Windows 10 or later:
+You need Windows 10 or later and [Chocolatey](https://chocolatey.org/install). This installs the [package](https://community.chocolatey.org/packages/kap-gpui):
 
 ```powershell
 choco install kap-gpui
 ```
+
+To update Kap, run `choco upgrade kap-gpui`. Chocolatey's moderators review each version, so a new one can arrive there later than on the releases page. To remove it, run `choco uninstall kap-gpui`.
 
 ### Download
 
