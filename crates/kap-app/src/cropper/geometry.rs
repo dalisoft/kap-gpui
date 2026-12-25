@@ -3,6 +3,8 @@ use kap_core::Rect;
 
 pub const MIN_SIZE: f64 = 20.;
 pub const HANDLE_REACH: f64 = 8.;
+/// How far the pointer moves before a press on the whole screen selects a part of it.
+const DRAG_START: f64 = 4.;
 pub const RATIOS: [Ratio; 6] = [
     Ratio(16, 9),
     Ratio(5, 4),
@@ -257,7 +259,8 @@ fn settle(rect: Rect, screen: Area) -> Rect {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Drag {
-    /// Pressed outside; becomes a resize once the pointer moves.
+    /// Pressed outside, or on a selection of the whole screen, which has no outside. Becomes a
+    /// new selection once the pointer moves.
     Pending(Pos),
     Move {
         from: Rect,
@@ -306,6 +309,11 @@ impl Selection {
         self.restore.is_some()
     }
 
+    /// Whether the selection covers the whole screen, chosen by the button or not.
+    pub fn covers_screen(&self) -> bool {
+        self.rect.is_some() && self.crop().is_none()
+    }
+
     pub fn is_dragging(&self) -> bool {
         self.drag.is_some()
     }
@@ -352,9 +360,6 @@ impl Selection {
     }
 
     pub fn press(&mut self, at: Pos) {
-        if self.is_fullscreen() {
-            return;
-        }
         self.drag = Some(match (self.hit(at), self.rect) {
             (Hit::Handle(handle), Some(from)) => {
                 let center = handle.position(from);
@@ -364,7 +369,7 @@ impl Selection {
                     grab: pos(at.x - center.x, at.y - center.y),
                 }
             }
-            (Hit::Inside, Some(from)) => Drag::Move { from, start: at },
+            (Hit::Inside, Some(from)) if !self.covers_screen() => Drag::Move { from, start: at },
             _ => Drag::Pending(at),
         });
     }
@@ -372,9 +377,12 @@ impl Selection {
     /// `lock` and `centered` are the momentary Shift and Alt modifiers.
     pub fn drag_to(&mut self, at: Pos, lock: bool, centered: bool) {
         if let Some(Drag::Pending(start)) = self.drag {
-            if at == start {
+            let moved = (at.x - start.x).abs().max((at.y - start.y).abs());
+            // A click must not replace the whole screen with a tiny area.
+            if moved == 0. || self.covers_screen() && moved < DRAG_START {
                 return;
             }
+            self.restore = None;
             self.drag = Some(Drag::Resize {
                 from: Rect {
                     x: start.x.round(),
@@ -414,6 +422,7 @@ impl Selection {
     pub fn release(&mut self) -> Released {
         match self.drag.take() {
             None => Released::Nothing,
+            Some(Drag::Pending(_)) if self.covers_screen() => Released::Nothing,
             Some(Drag::Pending(_)) => Released::ClickedOutside,
             Some(_) => {
                 if let Some(rect) = self.rect {
@@ -715,14 +724,32 @@ mod tests {
         let mut selection = selected(rect(1., 2., 100., 100.));
         selection.toggle_fullscreen();
         assert_eq!(selection.crop(), None);
-        selection.press(pos(10., 10.));
-        assert!(!selection.is_dragging());
         selection.toggle_fullscreen();
         assert_eq!(selection.crop(), Some(rect(1., 2., 100., 100.)));
         let mut empty = Selection::new(SCREEN);
         empty.toggle_fullscreen();
         empty.toggle_fullscreen();
         assert_eq!(empty.rect, None);
+    }
+
+    #[test]
+    fn a_drag_selects_a_part_of_the_whole_screen() {
+        let mut full = selected(rect(1., 2., 100., 100.));
+        full.toggle_fullscreen();
+        let covering = selected(rect(0., 0., 1000., 800.));
+        for mut selection in [full, covering] {
+            // Neither a click nor a trembling hand changes it.
+            selection.press(pos(300., 300.));
+            selection.drag_to(pos(302., 301.), false, false);
+            assert_eq!(selection.release(), Released::Nothing);
+            assert_eq!(selection.rect, Some(rect(0., 0., 1000., 800.)));
+
+            selection.press(pos(300., 300.));
+            selection.drag_to(pos(500., 400.), false, false);
+            assert_eq!(selection.release(), Released::Changed);
+            assert_eq!(selection.crop(), Some(rect(300., 300., 200., 100.)));
+            assert!(!selection.is_fullscreen());
+        }
     }
 
     #[test]

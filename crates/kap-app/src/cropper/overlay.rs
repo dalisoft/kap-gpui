@@ -381,16 +381,15 @@ impl Overlay {
         if self.bar_grab.is_some() {
             return CursorStyle::ClosedHand;
         }
-        if self.selection.is_fullscreen() {
-            return CursorStyle::Arrow;
-        }
         if self.selection.is_moving() {
             return CursorStyle::ClosedHand;
         }
         match self.selection.hit(self.pointer) {
             _ if !self.active => CursorStyle::Crosshair,
             Hit::Handle(handle) => handle_cursor(handle),
-            Hit::Inside if !self.selection.is_resizing() => CursorStyle::Arrow,
+            Hit::Inside if !self.selection.is_resizing() && !self.selection.covers_screen() => {
+                CursorStyle::Arrow
+            }
             _ => CursorStyle::Crosshair,
         }
     }
@@ -525,7 +524,8 @@ impl Render for Overlay {
                 .children(self.active.then(|| self.outline(false, scale)).flatten())
                 .into_any_element();
         }
-        let busy = self.selection.is_dragging();
+        // Not on a mere press, or the bar would flicker with each click on the full screen.
+        let busy = self.selection.is_moving() || self.selection.is_resizing();
         let view = cx.entity();
         self.shown_cursor = self.cursor();
         base.id("overlay")

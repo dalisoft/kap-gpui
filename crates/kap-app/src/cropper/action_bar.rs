@@ -118,11 +118,7 @@ fn main_controls(this: &Overlay, palette: Palette, cx: &mut Context<Overlay>) ->
                 icons::CROP,
                 false,
                 palette,
-                cx.listener(|this, _, window, cx| {
-                    if !this.selection.is_fullscreen() {
-                        this.toggle_advanced(window, cx);
-                    }
-                }),
+                cx.listener(|this, _, window, cx| this.toggle_advanced(window, cx)),
             ),
         ))
         .child(icon_at(

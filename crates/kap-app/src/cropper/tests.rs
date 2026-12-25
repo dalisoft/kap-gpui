@@ -110,6 +110,43 @@ fn clicking_outside_closes_but_the_bar_does_not(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn an_area_can_be_chosen_after_the_full_screen(cx: &mut TestAppContext) {
+    setup(cx);
+    let (view, mut window) = show(cx);
+    let fullscreen = |window: &VisualTestContext| {
+        view.read_with(window, |view, _| view.selection.is_fullscreen())
+    };
+    let enter = |window: &mut VisualTestContext| {
+        view.update_in(window, |view, window, cx| {
+            view.edit(window, cx, |selection| selection.toggle_fullscreen());
+        });
+        window.run_until_parked();
+        assert!(fullscreen(window));
+    };
+
+    enter(&mut window);
+    window.simulate_click(at(200., 200.), Modifiers::none());
+    assert!(
+        cx.update(|cx| is_open(cx)),
+        "a click keeps the selection open"
+    );
+    assert!(fullscreen(&window));
+    drag(at(100., 120.), at(500., 420.), &mut window);
+    assert_eq!(selected(&view, &mut window), Some((100., 120., 400., 300.)));
+    assert!(!fullscreen(&window));
+
+    enter(&mut window);
+    let bar = view.read_with(&window, |view, _| view.bar);
+    let size_button = at(bar.x as f32 + 44., bar.y as f32 + 32.);
+    window.simulate_click(size_button, Modifiers::none());
+    assert!(
+        !fullscreen(&window),
+        "the size button leaves the full screen"
+    );
+    assert_eq!(selected(&view, &mut window), Some((100., 120., 400., 300.)));
+}
+
+#[gpui::test]
 fn the_portal_window_records_and_closes_from_the_keyboard(cx: &mut TestAppContext) {
     let fake = setup(cx);
     let show = |cx: &mut TestAppContext| {
