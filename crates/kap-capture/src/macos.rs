@@ -1,12 +1,15 @@
 //! ScreenCaptureKit for the picture, AVCaptureSession for the microphone, AVAssetWriter for the
 //! file. Every timestamp is host time in nanoseconds until [`Timeline`] turns it into file time.
 
+mod clicks;
+
 use crate::*;
 use block2::RcBlock;
+use clicks::{Clicks, Point};
 use dispatch2::{DispatchQueue, DispatchRetained};
 use kap_core::Error;
 use objc2::{
-    AllocAnyThread, DefinedClass, MainThreadMarker, available, define_class, msg_send,
+    AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send,
     rc::{Retained, autoreleasepool},
     runtime::{AnyObject, Bool, NSObject, ProtocolObject},
 };
@@ -38,6 +41,8 @@ const FRAGMENT_SECONDS: i64 = 5;
 /// fragments coming and stops the writer from holding audio back to interleave it.
 const REPEAT_AFTER: i64 = SECOND;
 const HEARTBEAT: Duration = Duration::from_millis(250);
+/// How often the mouse is checked for clicks.
+const CLICK_INTERVAL: Duration = Duration::from_millis(10);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_WINDOW_SIZE: f64 = 50.0;
 const TRANSPORT_BUILT_IN: i32 = i32::from_be_bytes(*b"bltn");
@@ -48,7 +53,7 @@ pub fn capabilities() -> Capabilities {
     Capabilities {
         region_selection: true,
         window_list: true,
-        highlight_clicks: available!(macos = 15.0),
+        highlight_clicks: true,
         pause: true,
     }
 }
@@ -421,6 +426,9 @@ struct Writer {
     last_time: i64,
     /// `last_frame` has not been written because the encoder was busy.
     pending: bool,
+    clicks: Option<Clicks>,
+    /// The circle around a click that belongs to `last_frame`.
+    circle: Option<Point>,
     /// Host time at which the recording ended on its own.
     ended_at: Option<i64>,
     failure: Option<Error>,
@@ -487,6 +495,8 @@ impl Writer {
                 last_frame: None,
                 last_time: -1,
                 pending: false,
+                clicks: None,
+                circle: None,
                 ended_at: None,
                 failure: None,
             })
@@ -510,7 +520,30 @@ impl Writer {
             start: time,
             pauses: Vec::new(),
         });
+        self.circle = self.clicks.as_ref().and_then(|clicks| clicks.at(time));
         if let Some(time) = timeline.map(time) {
+            self.write_last_frame(time);
+        }
+    }
+
+    fn follow_clicks(&mut self, now: i64) {
+        if let Some(clicks) = &mut self.clicks {
+            clicks.sample(now);
+            self.follow(now);
+        }
+    }
+
+    /// A click on a static screen brings no new frame, so the last one is written again.
+    fn follow(&mut self, now: i64) {
+        let circle = self.clicks.as_ref().and_then(|clicks| clicks.at(now));
+        if circle == self.circle || self.ended_at.is_some() {
+            return;
+        }
+        // Otherwise the screen is moving, and the next frame shows it.
+        if let Some(time) = self.timeline.as_ref().and_then(|line| line.map(now))
+            && time - self.last_time >= 2 * self.frame_duration
+        {
+            self.circle = circle;
             self.write_last_frame(time);
         }
     }
@@ -529,6 +562,11 @@ impl Writer {
         } else {
             time.max(self.last_time + MILLISECOND)
         };
+        let highlighted = match (&mut self.clicks, self.circle) {
+            (Some(clicks), Some(center)) => clicks.draw(frame, center),
+            _ => None,
+        };
+        let frame = highlighted.as_ref().unwrap_or(frame);
         let written = unsafe {
             self.adaptor
                 .appendPixelBuffer_withPresentationTime(frame, cm_time(time))
@@ -607,6 +645,7 @@ impl Writer {
             return;
         };
         timeline.resume(now);
+        self.circle = self.clicks.as_ref().and_then(|clicks| clicks.at(now));
         if let (Some(time), None) = (timeline.map(now), self.ended_at) {
             self.write_last_frame(time);
         }
@@ -1069,9 +1108,6 @@ fn stream_configuration(
         config.setColorSpaceName(kCGColorSpaceSRGB);
         config.setQueueDepth(8);
         config.setShowsCursor(options.show_cursor);
-        if available!(macos = 15.0) {
-            config.setShowMouseClicks(options.highlight_clicks);
-        }
         config
     }
 }
@@ -1127,13 +1163,17 @@ fn begin(options: CaptureOptions) -> Result<Box<dyn Recording>> {
         .map(Microphone::open)
         .transpose()?;
 
+    let mut writer = Writer::new(
+        &options,
+        area.width,
+        area.height,
+        microphone.as_ref().map(|microphone| microphone.channels),
+    )?;
+    writer.clicks = options
+        .highlight_clicks
+        .then(|| Clicks::new(&bounds, scale, &area));
     let shared = Arc::new(Shared {
-        writer: Mutex::new(Writer::new(
-            &options,
-            area.width,
-            area.height,
-            microphone.as_ref().map(|microphone| microphone.channels),
-        )?),
+        writer: Mutex::new(writer),
         changed: Condvar::new(),
     });
     let content =
@@ -1207,11 +1247,21 @@ impl MacRecording {
     fn start_heartbeat(&mut self) -> Result<()> {
         let (stop, stopped) = mpsc::channel::<()>();
         let shared = self.shared.clone();
+        let interval = if shared.lock().clicks.is_some() {
+            CLICK_INTERVAL
+        } else {
+            HEARTBEAT
+        };
         let thread = std::thread::Builder::new()
             .name("kap-capture".into())
             .spawn(move || {
-                while stopped.recv_timeout(HEARTBEAT) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    autoreleasepool(|_| shared.lock().heartbeat(now()));
+                while stopped.recv_timeout(interval) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    autoreleasepool(|_| {
+                        let mut writer = shared.lock();
+                        let now = now();
+                        writer.follow_clicks(now);
+                        writer.heartbeat(now);
+                    });
                 }
             })?;
         self.heartbeat = Some((stop, thread));

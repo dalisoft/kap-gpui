@@ -390,3 +390,97 @@ fn strips_above_a_page_are_a_part_of_its_window() {
     ];
     assert_eq!(join(separate.clone()).len(), separate.len());
 }
+
+// ---- Clicks ----
+
+fn clicks() -> Clicks {
+    // An area at (100, 50) of the display.
+    Clicks::new(&DISPLAY, 2.0, &area(200, 100, 640, 480))
+}
+
+#[test]
+fn a_click_is_shown_where_and_as_long_as_the_button_is_down() {
+    let mut clicks = clicks();
+    let pointer = (DISPLAY.x + 110.0, DISPLAY.y + 70.0);
+    let ms = |time| time * MILLISECOND;
+    // The clicks from before the recording don't count.
+    clicks.update(ms(0), false, 7, pointer);
+    assert_eq!(clicks.at(ms(0)), None);
+
+    clicks.update(ms(10), true, 8, pointer);
+    clicks.update(ms(500), true, 8, (pointer.0 + 1.0, pointer.1));
+    clicks.update(ms(510), false, 8, pointer);
+    // Frames ask for the time they show, which is in the past.
+    assert_eq!(clicks.at(ms(9)), None);
+    assert_eq!(clicks.at(ms(499)), Some((20.0, 40.0)));
+    assert_eq!(clicks.at(ms(505)), Some((22.0, 40.0)));
+    assert_eq!(clicks.at(ms(510)), None);
+}
+
+#[test]
+fn a_tap_between_two_looks_at_the_mouse_is_shown() {
+    let mut clicks = clicks();
+    clicks.update(0, false, 7, (0.0, 0.0));
+    clicks.update(10 * MILLISECOND, false, 8, (0.0, 0.0));
+    assert!(clicks.at(100 * MILLISECOND).is_some());
+    clicks.update(200 * MILLISECOND, false, 8, (0.0, 0.0));
+    assert_eq!(clicks.at(200 * MILLISECOND), None);
+}
+
+fn luma(buffer: &CVPixelBuffer, x: usize, y: usize) -> u8 {
+    use objc2_core_video::*;
+    unsafe {
+        CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly);
+        let value = *CVPixelBufferGetBaseAddressOfPlane(buffer, 0)
+            .cast::<u8>()
+            .add(y * CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) + x);
+        CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly);
+        value
+    }
+}
+
+#[test]
+fn the_circle_is_black_with_white_edges_and_leaves_the_frame_alone() {
+    let frame = frame(100);
+    let drawn = clicks().draw(&frame, (160.0, 120.0)).unwrap();
+    for (x, brightness) in [(160, 100), (117, 16), (110, 100)] {
+        assert_eq!(luma(&drawn, x, 120), brightness, "at {x}");
+    }
+    // The edges are thin, so they are smoothed.
+    assert!(luma(&drawn, 114, 120) > 190 && luma(&drawn, 119, 120) > 190);
+    assert!((0..320).all(|x| luma(&frame, x, 120) == 100));
+}
+
+#[test]
+fn a_circle_over_the_edge_is_cut_off() {
+    let frame = frame(100);
+    for center in [(0.0, 0.0), (320.0, 240.0), (-5000.0, 120.0), (1e9, 1e9)] {
+        assert!(clicks().draw(&frame, center).is_some());
+    }
+    let drawn = clicks().draw(&frame, (0.0, 0.0)).unwrap();
+    assert_eq!(luma(&drawn, 42, 0), 16);
+}
+
+#[test]
+#[ignore = "needs the system video encoder, which sandboxes hide"]
+fn a_click_on_a_static_screen_gets_its_own_frames() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut writer = writer(folder.path().join("clicks.mp4"));
+    writer.clicks = Some(clicks());
+    writer.push_frame(frame(100), START);
+    let shown = |writer: &mut Writer, time, down| {
+        let clicks = writer.clicks.as_mut().unwrap();
+        clicks.update(
+            START + time,
+            down,
+            0,
+            (DISPLAY.x + 180.0, DISPLAY.y + 110.0),
+        );
+        writer.follow(START + time);
+        writer.last_time
+    };
+    assert_eq!(shown(&mut writer, SECOND / 2, false), 0);
+    assert_eq!(shown(&mut writer, SECOND, true), SECOND);
+    assert_eq!(shown(&mut writer, SECOND * 3 / 2, true), SECOND);
+    assert_eq!(shown(&mut writer, SECOND * 2, false), SECOND * 2);
+}
