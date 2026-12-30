@@ -248,6 +248,8 @@ commands:
   package:
     parameters:
       targets: { type: string }
+      # Variables for the compiler, which replace the release profile of Cargo.toml.
+      profile: { type: string, default: "" }
     steps:
       - make-checksums
       # The same code gives the same program, so only the packages are made again. To compile it anyway,
@@ -259,6 +261,8 @@ commands:
           name: Choose the compiled code for the package
           command: |
             cp target/rust-key target/package-key
+            # The libraries are compiled with these too.
+            if [ -n "<< parameters.profile >>" ]; then echo "<< parameters.profile >>" >>target/package-key; fi
             # As above, the large cache isn't needed then.
             if [ -e target/program/complete ]; then cat target/program/complete; echo none >>target/package-key; fi
       - restore_cache:
@@ -271,7 +275,7 @@ commands:
             if [ -e target/program/complete ]; then exit; fi
             rustup target add << parameters.targets >>
             # All at once, which uses the processor better than one after the other.
-            cargo build --release --locked -p kap-app $(printf -- '--target %s ' << parameters.targets >>)
+            << parameters.profile >> cargo build --release --locked -p kap-app $(printf -- '--target %s ' << parameters.targets >>)
             for target in << parameters.targets >>; do
               case $target in *windows*) program=kap.exe ;; *) program=kap ;; esac
               mkdir -p "target/program/$target"
@@ -448,7 +452,11 @@ jobs:
       - check
       - remember-pass
       - run: choco install innosetup --version 6.7.1 -y --no-progress
-      - package: { targets: x86_64-pc-windows-msvc }
+      # Optimizing all crates together took seven of the nine minutes here. Without it the installer is
+      # hardly larger (0.4 %).
+      - package:
+          targets: x86_64-pc-windows-msvc
+          profile: CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
       - run:
           name: Try the installer
           command: |
