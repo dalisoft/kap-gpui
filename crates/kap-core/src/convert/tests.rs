@@ -853,7 +853,8 @@ fn key_presses_are_drawn_at_their_time() {
                         let name = format!("{sound}-{start}-{}", format.id());
                         let mut frames = |keys| {
                             options.keys = keys;
-                            let output = dir.join(&name).with_extension(format.extension());
+                            // `with_extension` would cut the name at the point of the time.
+                            let output = dir.join(format!("{name}.{}", format.extension()));
                             software()
                                 .convert(
                                     &options,
