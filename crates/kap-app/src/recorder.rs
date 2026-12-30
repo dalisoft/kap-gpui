@@ -603,20 +603,25 @@ fn finish_now(cx: &mut App) {
     }
 }
 
-/// Quits after finishing the current recording.
+/// Quits after the questions about exports and new recordings, and after finishing the current
+/// recording.
 pub fn quit(cx: &mut App) {
-    if !exports::has_running(cx) {
-        return quit_now(cx);
-    }
-    exports::open(cx);
-    let answer = dialog::ask(
-        "Do you want to continue exporting?",
-        "Kap is currently exporting files. If you quit, the export task will be canceled.",
-        &["Quit", "Continue"],
-        cx,
-    );
+    let exports = exports::has_running(cx).then(|| {
+        exports::open(cx);
+        dialog::ask(
+            "Do you want to continue exporting?",
+            "Kap is currently exporting files. If you quit, the export task will be canceled.",
+            &["Quit", "Continue"],
+            cx,
+        )
+    });
     cx.spawn(async move |cx| {
-        if answer.await == Some(0) {
+        if let Some(answer) = exports
+            && answer.await != Some(0)
+        {
+            return;
+        }
+        if cx.update(editor::discard_all).await {
             cx.update(quit_now);
         }
     })

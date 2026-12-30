@@ -1,5 +1,6 @@
 use super::*;
 use crate::{exports, state};
+use futures::FutureExt as _;
 use gpui::{AnyWindowHandle, Entity, TestAppContext, VisualTestContext};
 use gpui_component::Root;
 use kap_core::VideoInfo;
@@ -155,6 +156,38 @@ fn closing_a_new_recording_asks_first(cx: &mut TestAppContext) {
     cx.run_until_parked();
     answer("enter", cx);
     assert!(cx.windows().is_empty());
+}
+
+#[gpui::test]
+fn quitting_asks_about_new_recordings(cx: &mut TestAppContext) {
+    let (_, cx) = editor(cx);
+    let editor = cx.windows()[0];
+    let quit = |cx: &mut VisualTestContext| {
+        let quits = cx.update(|_, cx| discard_all(cx));
+        cx.run_until_parked();
+        quits
+    };
+    // Other videos stay open and don't ask.
+    assert_eq!(quit(cx).now_or_never(), Some(true));
+    assert_eq!(cx.windows(), [editor]);
+
+    cx.update(|_, cx| {
+        cx.default_global::<NewRecordings>()
+            .0
+            .insert("/missing/clip.mp4".into());
+    });
+    for (key, quits) in [("escape", false), ("enter", true)] {
+        let first = quit(cx);
+        // Quitting again while the question is open doesn't ask twice.
+        assert_eq!(quit(cx).now_or_never(), Some(false));
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 2);
+        let dialog = windows.into_iter().find(|window| *window != editor);
+        VisualTestContext::from_window(dialog.unwrap(), cx).simulate_keystrokes(key);
+        cx.run_until_parked();
+        assert_eq!(first.now_or_never(), Some(quits));
+        assert_eq!(cx.windows().is_empty(), quits);
+    }
 }
 
 #[gpui::test]

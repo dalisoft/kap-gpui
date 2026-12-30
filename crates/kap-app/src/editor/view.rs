@@ -19,8 +19,8 @@ use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, BoxShadow, ClickEvent, Context, DispatchPhase,
     Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, ScrollEvent, SharedString,
-    Size, Window, canvas, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative,
-    rgb,
+    Size, Task, Window, canvas, div, img, linear_color_stop, linear_gradient, prelude::*, px,
+    relative, rgb,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable, StyledExt, WindowExt, h_flex, native_menu::NativeMenu,
@@ -232,37 +232,72 @@ impl Editor {
         if !tell && !ask {
             return true;
         }
+        self.close(tell, ask, window, cx).detach();
+        false
+    }
+
+    /// Asks before a new recording is discarded because Kap quits. `None` for other videos.
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Task<bool>> {
+        if !is_new_recording(&self.file, cx) {
+            return None;
+        }
+        // Either way, the question belongs to a window that can be seen.
+        window.activate_window();
+        cx.activate(true);
+        Some(if self.closing {
+            Task::ready(false)
+        } else {
+            self.close(false, true, window, cx)
+        })
+    }
+
+    /// Closes the window after the answers. Returns whether it did.
+    fn close(
+        &mut self,
+        tell: bool,
+        ask: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
         self.closing = true;
         cx.spawn_in(window, async move |this, cx| {
-            if tell {
-                let answer = cx.update(|_, cx| {
-                    flags::set(flags::BACKGROUND_CONVERSION, cx);
-                    dialog::ask(
-                        "Your export will continue in the background.",
-                        "You can access it through the Export History window.",
-                        &["OK"],
-                        cx,
-                    )
-                })?;
-                answer.await;
-            }
-            if ask {
-                let answer = cx.update(|_, cx| {
-                    dialog::ask(
-                        "Are you sure that you want to discard this recording?",
-                        "You will no longer be able to edit and export the original recording.",
-                        &["Cancel", "Discard"],
-                        cx,
-                    )
-                })?;
-                if answer.await != Some(1) {
-                    return this.update(cx, |this, _| this.closing = false);
+            let answers = async {
+                if tell {
+                    let answer = cx.update(|_, cx| {
+                        flags::set(flags::BACKGROUND_CONVERSION, cx);
+                        dialog::ask(
+                            "Your export will continue in the background.",
+                            "You can access it through the Export History window.",
+                            &["OK"],
+                            cx,
+                        )
+                    })?;
+                    answer.await;
                 }
-            }
-            cx.update(|window, _| window.remove_window())
+                if ask {
+                    let answer = cx.update(|_, cx| {
+                        dialog::ask(
+                            "Are you sure that you want to discard this recording?",
+                            "You will no longer be able to edit and export the original recording.",
+                            &["Cancel", "Discard"],
+                            cx,
+                        )
+                    })?;
+                    if answer.await != Some(1) {
+                        return this.update(cx, |this, _| {
+                            this.closing = false;
+                            false
+                        });
+                    }
+                }
+                cx.update(|window, _| {
+                    window.remove_window();
+                    true
+                })
+            };
+            // It fails when the window is already gone.
+            answers.await.unwrap_or(true)
         })
-        .detach();
-        false
     }
 
     pub(super) fn show_conversion(
@@ -1003,15 +1038,36 @@ impl Editor {
     }
 }
 
+fn editor_in(window: &Window, cx: &gpui::App) -> Option<Entity<Editor>> {
+    let root = window.root::<gpui_component::Root>().flatten()?;
+    root.read(cx).view().clone().downcast::<Editor>().ok()
+}
+
 /// Closes a window with the same questions as its system button.
 pub fn request_close(window: &mut Window, cx: &mut gpui::App) {
-    let editor = window
-        .root::<gpui_component::Root>()
-        .flatten()
-        .and_then(|root| root.read(cx).view().clone().downcast::<Editor>().ok());
-    if editor.is_none_or(|editor| editor.update(cx, |editor, cx| editor.may_close(window, cx))) {
+    let may_close = editor_in(window, cx)
+        .is_none_or(|editor| editor.update(cx, |editor, cx| editor.may_close(window, cx)));
+    if may_close {
         window.remove_window();
     }
+}
+
+/// Closes the editors of new recordings one after the other, asking each time. Returns false as
+/// soon as the user keeps one.
+pub fn discard_all(cx: &mut gpui::App) -> Task<bool> {
+    cx.spawn(async move |cx| {
+        for window in cx.update(|cx| cx.windows()) {
+            let discarded = window.update(cx, |_, window, cx| {
+                editor_in(window, cx)?.update(cx, |editor, cx| editor.discard(window, cx))
+            });
+            if let Ok(Some(discarded)) = discarded
+                && !discarded.await
+            {
+                return false;
+            }
+        }
+        true
+    })
 }
 
 /// One frame of the video as a JPEG.

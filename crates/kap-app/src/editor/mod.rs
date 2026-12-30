@@ -12,6 +12,8 @@ mod timeline;
 mod view;
 pub mod widgets;
 
+pub use view::discard_all;
+
 use crate::ui::{
     frame::Source,
     window::{self, Options},
