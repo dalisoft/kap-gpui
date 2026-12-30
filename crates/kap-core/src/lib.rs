@@ -13,7 +13,9 @@ pub mod paths;
 mod process;
 pub mod settings;
 pub mod types;
+mod version;
 
 pub use cancel::CancelToken;
 pub use error::{Error, Result};
 pub use types::*;
+pub use version::version;

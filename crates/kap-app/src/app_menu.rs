@@ -29,10 +29,9 @@ pub fn show_about(cx: &mut App) {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let version = concat!(
-            "Version ",
-            env!("CARGO_PKG_VERSION"),
-            "\nCopyright © Wulkano, Davlatjon Shavkatov"
+        let version = format!(
+            "Version {}\nCopyright © Wulkano, Davlatjon Shavkatov",
+            kap_core::version()
         );
         crate::dialog::ask("Kap", version, &["OK"], cx).detach();
     }

@@ -279,7 +279,7 @@ fn feedback_url() -> String {
          #### Workaround\n",
         std::env::consts::OS,
         std::env::consts::ARCH,
-        env!("CARGO_PKG_VERSION"),
+        kap_core::version(),
     );
     let issue = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new");
     url::Url::parse_with_params(issue, [("body", body)]).map_or_else(|_| issue.into(), Into::into)

@@ -55,16 +55,22 @@ commands:
       - run:
           name: Stop unless there is something to release
           command: if [ ! -s next-version ]; then circleci-agent step halt; fi
-  find-earlier-pass:
-    description: Finds out whether the same files have already passed in this job
+  make-checksums:
     steps:
       - run:
           name: Make a checksum of the files
           command: |
             mkdir -p target
-            # Git knows the checksum of every file and folder. These don't change the result.
-            git ls-tree HEAD | grep -vE $'\t(\.circleci|\.github|\.editorconfig|docs|media|[^/]*\.md)$' >target/source-key
+            # Git knows the checksum of every file and folder. These aren't compiled into the app.
+            git ls-tree HEAD | grep -vE $'\t(\.circleci|\.github|\.editorconfig|docs|media|packaging|scripts|[^/]*\.md)$' >target/code-key
+            cp target/code-key target/source-key
+            # The tests use these too.
+            git ls-tree HEAD packaging/Info.plist scripts/build-ffmpeg.sh scripts/fetch-tools.sh >>target/source-key
             cat target/source-key
+  find-earlier-pass:
+    description: Finds out whether the same files have already passed in this job
+    steps:
+      - make-checksums
       - restore_cache:
           name: Look for an earlier pass
           keys: ['passed-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/source-key" }}']
@@ -117,14 +123,13 @@ commands:
       - run:
           name: Set the release version
           command: |
-            # The caches keep their names in a release, which changes the version in Cargo.lock.
             mkdir -p target
             cat Cargo.toml Cargo.lock rust-toolchain.toml >target/rust-key
             # Only Windows has settings in there.
             if [ -n "<< parameters.exe >>" ]; then cat .cargo/config.toml >>target/rust-key; fi
             cat scripts/build-ffmpeg.sh scripts/fetch-tools.sh >target/tools-key
             date +%G-%V >target/week
-            if [ -s next-version ]; then scripts/set-version.sh "$(cat next-version)"; fi
+            if [ -s next-version ]; then echo "export KAP_VERSION='$(cat next-version)'" >>"$BASH_ENV"; fi
             # It helps repeated builds of the same files only, and takes much space in the cache.
             echo 'export CARGO_INCREMENTAL=0' >>"$BASH_ENV"
             # Nobody debugs the tests here. Without this data they compile faster and the cache is smaller.
@@ -244,21 +249,49 @@ commands:
     parameters:
       targets: { type: string }
     steps:
+      - make-checksums
+      # The same code gives the same program, so only the packages are made again. To compile it anyway,
+      # for example with a new Xcode or other options, raise the number in both names.
+      - restore_cache:
+          name: Look for the program of an earlier release
+          keys: ['program-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/code-key" }}']
+      - run:
+          name: Choose the compiled code for the package
+          command: |
+            cp target/rust-key target/package-key
+            # As above, the large cache isn't needed then.
+            if [ -e target/program/complete ]; then cat target/program/complete; echo none >>target/package-key; fi
       - restore_cache:
           name: Restore the compiled code for the package
-          keys: ['package-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}']
+          keys: ['package-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/package-key" }}']
+      - run:
+          name: Compile
+          no_output_timeout: 30m
+          command: |
+            if [ -e target/program/complete ]; then exit; fi
+            rustup target add << parameters.targets >>
+            # All at once, which uses the processor better than one after the other.
+            cargo build --release --locked -p kap-app $(printf -- '--target %s ' << parameters.targets >>)
+            for target in << parameters.targets >>; do
+              case $target in *windows*) program=kap.exe ;; *) program=kap ;; esac
+              mkdir -p "target/program/$target"
+              cp "target/$target/release/$program" "target/program/$target/"
+            done
+            echo "Compiled in $CIRCLE_BUILD_URL" >target/program/complete
+      - save_cache:
+          key: 'program-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/code-key" }}'
+          paths: [target/program]
       - run:
           name: Package
           no_output_timeout: 30m
           command: |
-            rustup target add << parameters.targets >>
-            # All at once, which uses the processor better than one after the other.
-            cargo build --release --locked -p kap-app $(printf -- '--target %s ' << parameters.targets >>)
-            for target in << parameters.targets >>; do KAP_TARGET=$target scripts/package.sh; done
+            for target in << parameters.targets >>; do
+              KAP_TARGET=$target KAP_PROGRAM=target/program/$target scripts/package.sh
+            done
             mkdir packages
             mv dist/Kap-* packages/
       - save_cache:
-          key: 'package-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/rust-key" }}'
+          key: 'package-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "target/package-key" }}'
           # Those of the other systems don't exist, which is only a warning.
           paths:
             - ~/.cargo/registry/cache

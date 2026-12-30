@@ -4,7 +4,6 @@ use node_semver::{Range, Version};
 use serde_json::Value;
 use std::sync::OnceLock;
 
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The last Electron release. This crate implements its plugin API, so plugins made for it fit too.
 const API_VERSION: &str = "3.6.0";
 
@@ -55,7 +54,7 @@ fn incompatibility_with(manifest: &Value, os: &str, os_version: &str) -> Option<
     // `kapVersion` is the old name.
     let range = field("version").or_else(|| manifest.get("kapVersion")?.as_str());
     if let Some(range) = range
-        && !satisfies(APP_VERSION, range)
+        && !satisfies(kap_core::version(), range)
         && !satisfies(API_VERSION, range)
     {
         return Some(format!("Requires Kap {range}"));

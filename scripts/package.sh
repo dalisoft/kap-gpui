@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Builds a release package for the current OS into dist/. Set KAP_TARGET to cross-build.
+# KAP_VERSION is the version, otherwise the one in Cargo.toml. KAP_PROGRAM is a folder with
+# the compiled program, so that it isn't built.
 # macOS: KAP_SIGN_IDENTITY picks a certificate. A stable one keeps the screen recording permission
 # across updates; without it the app is signed ad hoc and macOS asks again after every update.
 set -euo pipefail
@@ -7,11 +9,11 @@ set -euo pipefail
 umask 022
 cd "$(dirname "$0")/.."
 
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+version=${KAP_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
 target=${KAP_TARGET:-$(rustc -vV | sed -n 's/^host: //p')}
 arch=${target%%-*}
-cargo build --release --locked -p kap-app --target "$target"
-out=${CARGO_TARGET_DIR:-target}/$target/release
+out=${KAP_PROGRAM:-${CARGO_TARGET_DIR:-target}/$target/release}
+[ -n "${KAP_PROGRAM:-}" ] || cargo build --release --locked -p kap-app --target "$target"
 mkdir -p dist
 name=Kap-$version
 
@@ -21,6 +23,7 @@ case "$target" in
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp "$out/kap" "$app/Contents/MacOS/kap"
+    scripts/stamp-version.sh "$app/Contents/MacOS/kap" "$version"
     sed "s/@VERSION@/$version/" packaging/Info.plist >"$app/Contents/Info.plist"
     cp packaging/icon.icns "$app/Contents/Resources/icon.icns"
     # Helpers must be in a code directory to be signed as nested code.
@@ -57,6 +60,7 @@ case "$target" in
     chmod 755 "$root" # mktemp makes it private, and it becomes the package's top folder.
     # Private helpers sit next to the executable; only a link goes on PATH.
     install -Dm755 "$out/kap" "$root/usr/lib/kap/kap"
+    scripts/stamp-version.sh "$root/usr/lib/kap/kap" "$version"
     scripts/fetch-tools.sh "$root/usr/lib/kap" linux "$arch"
     install -d "$root/usr/bin"
     ln -s ../lib/kap/kap "$root/usr/bin/kap"
@@ -86,6 +90,7 @@ CONTROL
     rm -rf "$root"
     mkdir -p "$root"
     cp "$out/kap.exe" "$root/Kap.exe"
+    scripts/stamp-version.sh "$root/Kap.exe" "$version"
     # A new Windows doesn't have it. See .cargo/config.toml.
     if grep -qai 'vcruntime[0-9_]*\.dll' "$root/Kap.exe"; then
       echo "Kap.exe needs the Visual C++ runtime" >&2

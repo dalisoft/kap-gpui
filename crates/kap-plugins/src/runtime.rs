@@ -860,7 +860,7 @@ pub fn info(environment: &Environment) -> String {
         "release": crate::platform::os_version(),
         "cwd": environment.resolver.root(),
         "execPath": std::env::current_exe().unwrap_or_default(),
-        "appVersion": crate::platform::APP_VERSION,
+        "appVersion": kap_core::version(),
         "dataDir": environment.data_dir,
         "configPath": environment.config_path,
         "prettyName": environment.pretty_name,

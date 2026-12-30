@@ -665,7 +665,7 @@ const ASKED_KEY: &str = "askedForScreen";
 
 /// Returns whether this version had asked for access before.
 fn remember_asking(cx: &mut App) -> bool {
-    let version = env!("CARGO_PKG_VERSION");
+    let version = kap_core::version();
     let asked = state::settings(cx)
         .extra
         .get(ASKED_KEY)
