@@ -29,6 +29,7 @@ pub fn capabilities() -> Capabilities {
         region_selection: x11,
         window_list: x11,
         highlight_clicks: false,
+        record_keys: false,
         pause: true,
     }
 }

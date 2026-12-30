@@ -3914,6 +3914,7 @@ dependencies = [
  "dirs",
  "jiff 1.1.1",
  "log",
+ "resvg",
  "serde",
  "serde_json",
  "tempfile",

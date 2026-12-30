@@ -44,6 +44,7 @@ fn options(format: Format, input: &str, size: (u32, u32), trim: (f64, f64)) -> C
         should_crop: true,
         mute: false,
         edit_service: None,
+        keys: None,
     }
 }
 
@@ -754,4 +755,164 @@ fn settings_turn_hardware_off() {
         assert_eq!(log.contains("_videotoolbox"), hardware_encode);
         assert_eq!(log.contains("-hwaccel"), hardware_decode);
     }
+}
+
+/// Times of the frames in which something white is near the given height, and the frame count.
+fn white_frames(file: &Path, size: (u32, u32), y: f64) -> (Vec<usize>, usize) {
+    let output = ffmpeg::command(ffmpeg::ffmpeg_path().unwrap())
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args(["-fps_mode", "passthrough"])
+        .args(["-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let frames = output.stdout.chunks(width * height);
+    let count = frames.len();
+    let rows = |frame: &[u8]| {
+        frame
+            .chunks(width)
+            .enumerate()
+            .filter(|(_, row)| row.iter().any(|&gray| gray > 180))
+            .map(|(row, _)| row)
+            .collect::<Vec<_>>()
+    };
+    let white = frames
+        .enumerate()
+        .filter_map(|(index, frame)| {
+            let rows = rows(frame);
+            let middle = (rows.first()? + rows.last()?) as f64 / 2.0 / height as f64;
+            assert!((middle - y).abs() < 0.05, "{index}: {middle}");
+            Some(index)
+        })
+        .collect();
+    (white, count)
+}
+
+/// Every format, whole and trimmed, with and without sound, which FFmpeg seeks differently.
+#[test]
+fn key_presses_are_drawn_at_their_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let video = |name: &str, sound: bool| {
+        let file = dir.path().join(name);
+        let mut command = ffmpeg::command(ffmpeg::ffmpeg_path().unwrap());
+        command.args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=320x180:r=10",
+        ]);
+        if sound {
+            command.args(["-f", "lavfi", "-i", "sine"]);
+        }
+        let status = command
+            .args(["-t", "6", "-pix_fmt", "yuv420p"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        file
+    };
+    let inputs = [video("silent.mp4", false), video("sound.mp4", true)];
+    let caption = |start: f64, end: f64| crate::keys::Caption {
+        start,
+        end,
+        text: "MMMM".into(),
+    };
+    let keys = crate::keys::Overlay {
+        captions: std::sync::Arc::new(vec![
+            caption(1.0, 2.0),
+            caption(3.0, 3.5),
+            caption(4.5, 9.0),
+        ]),
+        frame: (320, 180),
+        center: (0.5, 0.25),
+    };
+    let trims = [
+        // Whole, from the middle of a caption, and after a long silence.
+        ((0.0, 6.0), [(10, 20), (30, 35), (45, 60)].as_slice()),
+        ((1.5, 4.0), &[(0, 5), (15, 20)]),
+        ((3.2, 6.0), &[(0, 3), (13, 28)]),
+    ];
+    thread::scope(|scope| {
+        for format in Format::ALL {
+            let (inputs, keys, dir) = (&inputs, &keys, dir.path());
+            scope.spawn(move || {
+                for (input, sound) in inputs.iter().zip([false, true]) {
+                    for ((start, end), expected) in trims {
+                        let whole = (start, end) == (0.0, 6.0);
+                        let mut options = ConversionOptions {
+                            input: input.clone(),
+                            fps: 10,
+                            should_crop: !whole,
+                            ..options(format, "", (320, 180), (start, end))
+                        };
+                        let name = format!("{sound}-{start}-{}", format.id());
+                        let mut frames = |keys| {
+                            options.keys = keys;
+                            let output = dir.join(&name).with_extension(format.extension());
+                            software()
+                                .convert(
+                                    &options,
+                                    &Settings::default(),
+                                    &output,
+                                    &|_| {},
+                                    &CancelToken::new(),
+                                )
+                                .unwrap();
+                            white_frames(&output, (320, 180), 0.25)
+                        };
+                        let (none, plain) = frames(None);
+                        assert!(none.is_empty());
+                        let (white, count) = frames(Some(keys.clone()));
+                        assert_eq!(count, plain, "{name}");
+                        let expected: Vec<_> =
+                            expected.iter().flat_map(|&(from, to)| from..to).collect();
+                        // FFmpeg rounds times to the nearest frame of the export.
+                        let wrong = |a: &[usize], b: &[usize]| {
+                            a.iter().filter(|frame| !b.contains(frame)).count()
+                        };
+                        let wrong = wrong(&white, &expected) + wrong(&expected, &white);
+                        assert!(wrong <= 3, "{name}: {white:?} of {count}");
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn key_presses_come_before_other_filters() {
+    let keys = crate::keys::Overlay {
+        captions: std::sync::Arc::new(vec![crate::keys::Caption {
+            start: 0.0,
+            end: 1.0,
+            text: "a".into(),
+        }]),
+        frame: (640, 480),
+        center: (0.5, 0.0),
+    };
+    let keys = Track::new(&keys, 0.0, 2.0, 0.0).unwrap().unwrap();
+    let args = |args: &str| {
+        let args = joined(&keys.add_to(args.split(' ').map(OsString::from).collect()));
+        let list = args.split(' ').find(|arg| arg.ends_with("keys.txt"));
+        // The left edge depends on the font.
+        let args = args.replace(list.unwrap(), "/k");
+        args.replace(&format!("overlay={}:", keys.left), "overlay=L:")
+    };
+    assert_eq!(
+        args("-ss 1 -i /in -t 2 -s 10x10 /out"),
+        "-ss 1 -i /in -f concat -safe 0 -i /k -t 2 -s 10x10 -filter_complex [0:v][1:v]overlay=L:0 /out"
+    );
+    assert_eq!(
+        args("-i /in -vf fps=1 /out"),
+        "-i /in -f concat -safe 0 -i /k -filter_complex [0:v][1:v]overlay=L:0[keys];[keys]fps=1 /out"
+    );
+    assert_eq!(
+        args("-i /in -i /p -filter_complex [0:v]fps=1[x];[x][1:v]paletteuse /out"),
+        "-i /in -i /p -f concat -safe 0 -i /k -filter_complex [0:v][2:v]overlay=L:0[keys];[keys]fps=1[x];[x][1:v]paletteuse /out"
+    );
 }

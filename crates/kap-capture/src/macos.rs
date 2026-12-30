@@ -54,6 +54,7 @@ pub fn capabilities() -> Capabilities {
         region_selection: true,
         window_list: true,
         highlight_clicks: true,
+        record_keys: true,
         pause: true,
     }
 }

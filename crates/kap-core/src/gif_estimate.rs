@@ -1,5 +1,6 @@
 use crate::{
     CancelToken, ConversionOptions, Error, Result, ffmpeg,
+    keys::Track,
     process::{Job, run},
     settings::Settings,
 };
@@ -145,6 +146,16 @@ impl Estimator {
             "fps={},scale={}:{}:flags=lanczos",
             options.fps, options.width, options.height
         );
+        // The sample's time begins at 0.
+        let end = sample.start + sample.duration;
+        let keys = match &options.keys {
+            Some(keys) => Track::new(keys, sample.start, end, sample.start)?,
+            None => None,
+        };
+        let with_keys = |args: Vec<OsString>| match &keys {
+            Some(keys) => keys.add_to(args),
+            None => args,
+        };
         let mut source = list(&["-v", "error", "-nostdin", "-y"]);
         source.extend(list(&["-ss", &sample.start.to_string()]));
         source.extend(list(&["-t", &sample.duration.to_string()]));
@@ -160,7 +171,7 @@ impl Estimator {
             let mut args = source.clone();
             args.extend(list(&["-vf", &format!("{filter},palettegen")]));
             args.push(palette.clone().into());
-            step("ffmpeg", &self.ffmpeg, &args, timeout, cancel)?;
+            step("ffmpeg", &self.ffmpeg, &with_keys(args), timeout, cancel)?;
             source.extend(["-i".into(), palette.into()]);
             format!("[0:v]{filter}[x];[x][1:v]paletteuse")
         };
@@ -176,7 +187,7 @@ impl Estimator {
             repeat,
         ]));
         args.push(output.clone().into());
-        step("ffmpeg", &self.ffmpeg, &args, timeout, cancel)?;
+        step("ffmpeg", &self.ffmpeg, &with_keys(args), timeout, cancel)?;
 
         if let Some(gifsicle) = &self.gifsicle {
             let mut args = list(&["--batch"]);
@@ -251,6 +262,7 @@ mod tests {
             should_crop: true,
             mute: true,
             edit_service: None,
+            keys: None,
         }
     }
 

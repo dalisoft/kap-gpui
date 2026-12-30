@@ -4,6 +4,7 @@ use super::{
     conversion::{self, Conversion, ConversionEvent},
     dimensions::Dimensions,
     flags, is_new_recording,
+    keys::Keys,
     options::{Estimate, Options, OptionsEvent, has_sound},
     player::{Player, Preview},
     resize::resize,
@@ -26,7 +27,7 @@ use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable, StyledExt, WindowExt, h_flex, native_menu::NativeMenu,
     v_flex,
 };
-use kap_core::VideoInfo;
+use kap_core::{VideoInfo, keys::Caption};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -52,9 +53,20 @@ const HANDLE_REACH: Pixels = px(8.);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Drag {
-    Scrub { was_playing: bool },
-    Start { was_playing: bool },
-    End { was_playing: bool },
+    Scrub {
+        was_playing: bool,
+    },
+    Start {
+        was_playing: bool,
+    },
+    End {
+        was_playing: bool,
+    },
+    /// The caption with the keys. `grip` is where it was grabbed.
+    Keys {
+        was_playing: bool,
+        grip: Point<Pixels>,
+    },
 }
 
 /// Picked in the video's menu.
@@ -64,6 +76,8 @@ enum Choose {
     Snapshot,
     SaveOriginal,
     CopyOriginal,
+    ShowKeys,
+    ResetKeys,
 }
 
 /// How far the title bar and controls are in, from 0 to 1.
@@ -94,6 +108,7 @@ pub struct Editor {
     pub player: Entity<Player>,
     preview: Entity<Preview>,
     pub options: Entity<Options>,
+    pub keys: Entity<Keys>,
     focus: FocusHandle,
     bar: Bounds<Pixels>,
     drag: Option<Drag>,
@@ -145,11 +160,17 @@ impl Editor {
         title: SharedString,
         info: VideoInfo,
         source: Source,
+        captions: Vec<Caption>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let player = cx.new(|cx| Player::new(source.clone(), &info, window, cx));
         let preview = cx.new(|cx| Preview::new(source, &info, window, cx));
+        let video = Dimensions {
+            width: info.width,
+            height: info.height,
+        };
+        let keys = cx.new(|cx| Keys::new(captions, video, window, cx));
         let focus = cx.focus_handle();
         let options = cx.new(|cx| {
             Options::new(
@@ -157,6 +178,7 @@ impl Editor {
                 title.clone(),
                 &info,
                 player.clone(),
+                keys.clone(),
                 focus.clone(),
                 window,
                 cx,
@@ -165,6 +187,7 @@ impl Editor {
         cx.observe(&player, |_, _, cx| cx.notify()).detach();
         cx.observe(&preview, |_, _, cx| cx.notify()).detach();
         cx.observe(&options, |_, _, cx| cx.notify()).detach();
+        cx.observe(&keys, |_, _, cx| cx.notify()).detach();
         cx.observe_window_activation(window, |this, window, cx| {
             this.activation_changed(window.is_window_active(), cx)
         })
@@ -191,6 +214,7 @@ impl Editor {
             player,
             preview,
             options,
+            keys,
             focus,
             bar: Bounds::default(),
             drag: None,
@@ -201,10 +225,7 @@ impl Editor {
                 from: 0.,
                 since: Instant::now(),
             },
-            video: Dimensions {
-                width: info.width,
-                height: info.height,
-            },
+            video,
             showing: Showing::Editor,
             next: None,
             fades: 0,
@@ -453,29 +474,40 @@ impl Editor {
         self.drag = Some(drag);
         self.player.update(cx, |player, cx| player.pause(cx));
         if matches!(drag, Drag::Scrub { .. }) {
-            self.drag_to(event.position.x, window, cx);
+            self.drag_to(event.position, window, cx);
         }
         cx.stop_propagation();
         cx.notify();
     }
 
-    fn drag_to(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(time) = time_at(&self.player.read(cx).trim, self.bar, x) else {
+    fn drag_to(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Drag::Keys { grip, .. }) = self.drag {
+            return self
+                .keys
+                .update(cx, |keys, cx| keys.move_to(position - grip, cx));
+        }
+        let Some(time) = time_at(&self.player.read(cx).trim, self.bar, position.x) else {
             return;
         };
         self.player.update(cx, |player, cx| match self.drag {
             Some(Drag::Scrub { .. }) => player.seek(time, window, cx),
             Some(Drag::Start { .. }) => player.set_trim_start(time, window, cx),
             Some(Drag::End { .. }) => player.set_trim_end(time, window, cx),
-            None => {}
+            Some(Drag::Keys { .. }) | None => {}
         });
     }
 
     fn drag_end(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.drag, Some(Drag::Keys { .. })) {
+            self.keys.update(cx, |keys, cx| keys.remember_position(cx));
+        }
         if let Some(
             Drag::Scrub { was_playing: true }
             | Drag::Start { was_playing: true }
-            | Drag::End { was_playing: true },
+            | Drag::End { was_playing: true }
+            | Drag::Keys {
+                was_playing: true, ..
+            },
         ) = self.drag.take()
         {
             self.player.update(cx, |player, cx| player.play(cx))
@@ -548,21 +580,31 @@ impl Editor {
             Choose::Snapshot => self.save_snapshot(window, cx),
             Choose::SaveOriginal => self.save_original(window, cx),
             Choose::CopyOriginal => copy_file(self.file.clone(), window, cx),
+            Choose::ShowKeys => self.keys.update(cx, |keys, cx| keys.toggle(cx)),
+            Choose::ResetKeys => self.keys.update(cx, |keys, cx| keys.reset_position(cx)),
         }
     }
 
     fn open_menu(&self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         // Kap 3 has the original in its File menu, which only macOS has.
-        NativeMenu::new()
+        let mut menu = NativeMenu::new()
             .menu("Snapshot", Box::new(Choose::Snapshot))
             .separator()
             .menu("Save Original…", Box::new(Choose::SaveOriginal))
-            .menu("Copy Original", Box::new(Choose::CopyOriginal))
-            .show(position, window, cx);
+            .menu("Copy Original", Box::new(Choose::CopyOriginal));
+        let keys = self.keys.read(cx);
+        if !keys.is_empty() {
+            menu = menu
+                .separator()
+                .menu_with_check("Show Keys", keys.shown, Box::new(Choose::ShowKeys))
+                .menu("Reset Key Position", Box::new(Choose::ResetKeys));
+        }
+        menu.show(position, window, cx);
     }
 
     fn video(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let player = self.player.clone();
+        let keys = self.keys.clone();
         let image = self.player.read(cx).image();
         let error = self.player.read(cx).error.clone();
         let scale = window.scale_factor();
@@ -573,6 +615,7 @@ impl Editor {
             .child(
                 canvas(
                     move |bounds, window, cx| {
+                        keys.update(cx, |keys, cx| keys.set_stage(bounds, cx));
                         let pixels = |length: Pixels| (f32::from(length) * scale).round() as u32;
                         player.update(cx, |player, cx| {
                             player.set_view_size(
@@ -612,6 +655,47 @@ impl Editor {
                     this.open_menu(event.position, window, cx);
                 }),
             )
+    }
+
+    /// The pressed keys, which can be dragged to another place.
+    fn key_caption(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (image, bounds) = self.keys.read(cx).picture()?;
+        let stage = self.keys.read(cx).stage();
+        let place = bounds.origin - stage.origin;
+        Some(
+            div()
+                .id("keys")
+                .debug_selector(|| "keys".into())
+                .absolute()
+                .left(place.x)
+                .top(place.y)
+                .w(bounds.size.width)
+                .h(bounds.size.height)
+                .cursor_move()
+                .occlude()
+                .child(img(image).size_full().object_fit(ObjectFit::Fill))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.drag = Some(Drag::Keys {
+                            was_playing: this.player.read(cx).is_playing(),
+                            grip: event.position - bounds.origin,
+                        });
+                        // Otherwise the caption could end while it is being moved.
+                        this.player.update(cx, |player, cx| player.pause(cx));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.open_menu(event.position, window, cx);
+                    }),
+                ),
+        )
     }
 
     /// Whether the pointer is over the video. Goes by position: the controls and their menu cover
@@ -660,7 +744,7 @@ impl Editor {
                     if phase == DispatchPhase::Capture {
                         moved.update(cx, |this, cx| {
                             if event.pressed_button == Some(MouseButton::Left) {
-                                this.drag_to(event.position.x, window, cx);
+                                this.drag_to(event.position, window, cx);
                             } else {
                                 // The button was released outside the window.
                                 this.drag_end(cx);
@@ -989,7 +1073,12 @@ impl Editor {
         let now = Instant::now();
         // The slider's bubble lies on the video but belongs to the options.
         let over_video = self.mouse_over && !self.options.read(cx).fps_popup_is_open();
-        let shown = over_video || self.drag.is_some();
+        // The controls would cover the lower part, where the keys may go too.
+        let shown = match self.drag {
+            Some(Drag::Keys { .. }) => false,
+            Some(_) => true,
+            None => over_video,
+        };
         if shown != self.reveal.shown {
             self.reveal = Reveal {
                 from: self.reveal.at(now),
@@ -1014,6 +1103,9 @@ impl Editor {
             window.request_animation_frame();
         }
         let reveal = self.update_reveal(window, cx);
+        let time = self.player.read(cx).time();
+        self.keys
+            .update(cx, |keys, cx| keys.follow(time, window, cx));
         v_flex()
             .size_full()
             .child(
@@ -1025,6 +1117,7 @@ impl Editor {
                     .overflow_hidden()
                     .bg(gpui::black())
                     .child(self.video(window, cx))
+                    .children(self.key_caption(cx))
                     .when(reveal > 0., |stage| stage.child(self.controls(reveal, cx)))
                     .child(self.play_bar(reveal, cx))
                     .when(reveal > 0. && widgets::draws_title_bar(), |stage| {

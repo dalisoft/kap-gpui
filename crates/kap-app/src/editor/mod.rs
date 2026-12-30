@@ -4,6 +4,7 @@ pub mod audio;
 mod conversion;
 pub mod dimensions;
 mod flags;
+mod keys;
 mod options;
 mod player;
 mod resize;
@@ -77,7 +78,8 @@ pub fn open(file: PathBuf, name: Option<String>, cx: &mut App) {
             if info.width == 0 || info.height == 0 {
                 Err(kap_core::Error::other("The file has no video"))
             } else {
-                Ok((info, Source::new(file.clone(), hardware)))
+                let captions = kap_core::keys::captions(&kap_core::keys::load(&file));
+                Ok((info, Source::new(file.clone(), hardware), captions))
             }
         });
         (file, video)
@@ -93,14 +95,16 @@ pub fn open(file: PathBuf, name: Option<String>, cx: &mut App) {
                 resizable,
             };
             match video {
-                Ok((info, source)) => {
+                Ok((info, source, captions)) => {
                     let screen = cx
                         .primary_display()
                         .map_or(size(px(1440.), px(900.)), |display| display.bounds().size);
                     let content = content_size(screen);
                     let options = options(content, size(px(MIN_WIDTH), px(MIN_HEIGHT)), true);
                     window::open_or_focus(key, options, cx, move |window, cx| {
-                        cx.new(|cx| view::Editor::new(file, title, info, source, window, cx))
+                        cx.new(|cx| {
+                            view::Editor::new(file, title, info, source, captions, window, cx)
+                        })
                     });
                 }
                 Err(error) => {

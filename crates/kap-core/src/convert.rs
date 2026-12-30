@@ -8,6 +8,7 @@
 use crate::{
     CancelToken, ConversionOptions, Error, Format, Progress, Result, ffmpeg,
     hw::{self, Backend, Codec, Detected},
+    keys::Track,
     process::{self, Job},
     settings::Settings,
 };
@@ -114,6 +115,11 @@ impl Tools {
     ) -> Result<PathBuf> {
         cancel.check()?;
         let options = &absolute(options)?;
+        // FFmpeg's time begins at the trim when it seeks by itself.
+        let keys = &track(
+            options,
+            options.format == Format::Mp4 && needs_resize(options),
+        )?;
         let codec = match options.format {
             Format::Mp4 => Some(Codec::H264),
             Format::Hevc => Some(Codec::Hevc),
@@ -134,7 +140,7 @@ impl Tools {
             Vec::new()
         };
         match options.format {
-            Format::Gif => self.gif(options, settings, &partial.file, progress, cancel)?,
+            Format::Gif => self.gif(options, keys, settings, &partial.file, progress, cancel)?,
             Format::Webm | Format::Apng => {
                 let mut args = seek;
                 args.extend(if options.format == Format::Webm {
@@ -142,7 +148,13 @@ impl Tools {
                 } else {
                     apng_args(options, settings.loop_exports, &partial.file)
                 });
-                self.own(&args, options, CONVERTING, progress, cancel)?;
+                self.own(
+                    &with_keys(args, keys),
+                    options,
+                    CONVERTING,
+                    progress,
+                    cancel,
+                )?;
             }
             Format::Mp4 | Format::Hevc | Format::Av1 => {
                 let hardware = &self.detected.hardware;
@@ -167,7 +179,7 @@ impl Tools {
                         let encoder = e.map_or(Encoder::Software { libaom }, Encoder::Hardware);
                         let mut args = seek.clone();
                         args.extend(video_args(options, encoder, opus, &partial.file));
-                        args
+                        with_keys(args, keys)
                     },
                 )?;
             }
@@ -189,6 +201,7 @@ impl Tools {
         let mut args = trimmed_input(options);
         args.extend(size_args(options));
         args.push(partial.file.clone().into());
+        let args = with_keys(args, &track(options, true)?);
         let decode = self.detected.hardware.decode;
         let decode = decode.filter(|_| settings.hardware_decode);
         self.ladder(options, "Cropping", decode, None, progress, cancel, &|_| {
@@ -260,6 +273,7 @@ impl Tools {
     fn gif(
         &self,
         options: &ConversionOptions,
+        keys: &Option<Track>,
         settings: &Settings,
         output: &Path,
         progress: OnProgress,
@@ -280,7 +294,7 @@ impl Tools {
         };
         let mut args = seek.clone();
         args.extend(palette_args(options, &palette));
-        self.own(&args, options, CONVERTING, &|_| {}, cancel)?;
+        self.own(&with_keys(args, keys), options, CONVERTING, &|_| {}, cancel)?;
         // Sometimes if the clip is too short or fps too low, the palette is not generated.
         let palette = palette.exists().then_some(palette);
         // Without the seek this pass also dithers every frame before the trim.
@@ -291,7 +305,13 @@ impl Tools {
             settings.loop_exports,
             output,
         ));
-        self.own(&args, options, CONVERTING, progress, cancel)?;
+        self.own(
+            &with_keys(args, keys),
+            options,
+            CONVERTING,
+            progress,
+            cancel,
+        )?;
 
         let Some(gifsicle) = &self.gifsicle else {
             log::info!("gifsicle was not found; the GIF is not compressed");
@@ -414,6 +434,21 @@ impl Partial {
             source,
         })?;
         Ok(self.output.clone())
+    }
+}
+
+/// The key presses to draw. `seeks` tells that FFmpeg's time begins at the start of the trim.
+fn track(options: &ConversionOptions, seeks: bool) -> Result<Option<Track>> {
+    let origin = if seeks { options.start } else { 0.0 };
+    options.keys.as_ref().map_or(Ok(None), |keys| {
+        Track::new(keys, options.start, options.end, origin)
+    })
+}
+
+fn with_keys(args: Vec<OsString>, keys: &Option<Track>) -> Vec<OsString> {
+    match keys {
+        Some(keys) => keys.add_to(args),
+        None => args,
     }
 }
 

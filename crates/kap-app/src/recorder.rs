@@ -224,7 +224,12 @@ pub fn start(target: Target, cx: &mut App) {
         recorder.options = None;
     });
     cx.spawn(async move |cx| {
-        let backend = recorder.read_with(cx, |recorder, _| recorder.backend.clone());
+        let (backend, record_keys) = recorder.read_with(cx, |recorder, cx| {
+            // Settings of a Mac may also be used where Kap can't record keys.
+            let keys = state::settings(cx).record_keys && kap_capture::capabilities().record_keys;
+            (recorder.backend.clone(), keys)
+        });
+        let keys_backend = backend.clone();
         let permission = cx
             .background_spawn(async move { backend.permission() })
             .await;
@@ -232,6 +237,18 @@ pub fn start(target: Target, cx: &mut App) {
             cx.update(|cx| {
                 settle(cx);
                 wait_for_permission(cx);
+            });
+            return;
+        }
+        if record_keys
+            && cx
+                .background_spawn(async move { keys_backend.keys_permission() })
+                .await
+                == Permission::Denied
+        {
+            cx.update(|cx| {
+                settle(cx);
+                explain_missing_keys(cx);
             });
             return;
         }
@@ -283,6 +300,7 @@ async fn launch(target: Target, cx: &mut AsyncApp) -> Result<()> {
     let (options, services) = cx
         .background_spawn({
             let backend = backend.clone();
+            let settings = settings.clone();
             async move {
                 let services = enabled_services(&plugins, &settings.enabled_record_services);
                 let options = CaptureOptions {
@@ -327,10 +345,16 @@ async fn launch(target: Target, cx: &mut AsyncApp) -> Result<()> {
             log::error!("Could not remember the active recording: {error}");
         }
     });
+    let record_keys = settings.record_keys;
     cx.background_spawn(async move {
         // Held while starting, so quitting waits for the capture and can finish it.
         let mut slot = lock(&slot);
-        *slot = Some(backend.start(options)?);
+        let recording = backend.start(options)?;
+        *slot = Some(if record_keys {
+            kap_capture::with_keys(recording)
+        } else {
+            recording
+        });
         Ok(())
     })
     .await
@@ -691,6 +715,36 @@ fn wait_for_permission(cx: &mut App) {
     recorder.update(cx, |recorder, _| recorder.permission_wait = Some(wait));
 }
 
+/// Before the recording: afterwards it would be too late to get the keys.
+fn explain_missing_keys(cx: &mut App) {
+    cropper::close(cx);
+    let answer = dialog::ask(
+        "Kap cannot see key presses.",
+        "Allow Kap in System Settings › Privacy & Security › Input Monitoring, then restart Kap. \
+         You can also record without key presses.",
+        &["Cancel", "Turn Off Key Presses", "Open System Settings"],
+        cx,
+    );
+    cx.spawn(async move |cx| match answer.await {
+        Some(1) => cx.update(|cx| {
+            state::update_settings(cx, |settings| settings.record_keys = false);
+            cropper::open(cx);
+        }),
+        Some(2) => {
+            let opened = cx
+                .background_spawn(async { kap_capture::open_keys_settings() })
+                .await;
+            if let Err(error) = opened {
+                cx.update(|cx| {
+                    dialog::error("Could not open System Settings.", error.to_string(), cx)
+                });
+            }
+        }
+        _ => {}
+    })
+    .detach();
+}
+
 /// Offers the system's settings, as Kap 3 did. Returns whether the user wants to go there.
 async fn open_permission_settings(backend: Arc<dyn Backend>, cx: &mut AsyncApp) -> bool {
     let answer = cx.update(|cx| {
@@ -981,6 +1035,28 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1, "Kap asks");
         assert_eq!((count(&fake.asked), count(&fake.started)), (2, 0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn missing_keys_are_told_before_recording(cx: &mut TestAppContext) {
+        let fake = setup(cx);
+        fake.keys_denied.store(true, Ordering::SeqCst);
+        cx.update(|cx| {
+            state::update_settings(cx, |settings| settings.record_keys = true);
+            start(Target::default(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| phase(cx)), Phase::Idle);
+        assert_eq!((cx.windows().len(), count(&fake.started)), (1, 0));
+
+        // Without key presses, nothing stands in the way.
+        cx.update(|cx| {
+            state::update_settings(cx, |settings| settings.record_keys = false);
+            start(Target::default(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(count(&fake.started), 1);
     }
 
     #[test]

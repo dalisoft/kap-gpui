@@ -104,6 +104,9 @@ pub struct ConversionOptions {
     pub should_crop: bool,
     pub mute: bool,
     pub edit_service: Option<EditService>,
+    /// Key presses to draw on the video.
+    #[serde(skip)]
+    pub keys: Option<crate::keys::Overlay>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

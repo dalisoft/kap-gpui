@@ -2,6 +2,7 @@
 
 use super::{
     dimensions::{Dimensions, PERCENTAGES, clamp_fps, max_fps, parse_number},
+    keys::Keys,
     player::Player,
     share::Share,
     widgets::{self, Clear, icons},
@@ -128,6 +129,7 @@ pub struct Options {
     share_chosen: bool,
     edit: Option<EditService>,
     player: Entity<Player>,
+    keys: Entity<Keys>,
     catalog: Entity<Catalog>,
     apps: HashMap<&'static str, Vec<OpenApp>>,
     width_input: Entity<InputState>,
@@ -161,11 +163,13 @@ impl Drop for Options {
 }
 
 impl Options {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         file: PathBuf,
         title: SharedString,
         info: &VideoInfo,
         player: Entity<Player>,
+        keys: Entity<Keys>,
         editor_focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -195,6 +199,8 @@ impl Options {
         .detach();
         cx.observe(&player, |this, _, cx| this.update_estimate(cx))
             .detach();
+        cx.observe(&keys, |this, _, cx| this.update_estimate(cx))
+            .detach();
         let settings = state::AppState::global(cx).settings.clone();
         cx.observe(&settings, |this, _, cx| this.update_estimate(cx))
             .detach();
@@ -211,6 +217,7 @@ impl Options {
             share_chosen: false,
             edit: None,
             player,
+            keys,
             catalog,
             apps: HashMap::new(),
             width_input,
@@ -473,6 +480,7 @@ impl Options {
             should_crop: !player.trim.is_full() || self.size != self.source,
             mute: player.is_muted(),
             edit_service: self.edit.clone(),
+            keys: self.keys.read(cx).overlay(),
         }
     }
 

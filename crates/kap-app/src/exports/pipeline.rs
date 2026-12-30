@@ -130,6 +130,7 @@ impl Job {
             options.start = 0.;
             options.input = edited;
             options.should_crop = false;
+            options.keys = None;
         }
         let dir = self.dir.path().join(format.id());
         std::fs::create_dir_all(&dir)?;
@@ -151,7 +152,8 @@ impl Job {
                 .path()
                 .join(format!("{name}-{}.{extension}", options.format.id()))
         };
-        let input = if options.should_crop {
+        // The plugin may change the speed, so the keys must be on the video before it.
+        let input = if options.should_crop || options.keys.is_some() {
             self.engine.crop(self, options, &path("cropped"))?
         } else {
             options.input.clone()
@@ -268,18 +270,20 @@ pub mod tests {
     }
 
     impl Engine for FakeEngine {
-        fn crop(&self, _: &Job, _: &ConversionOptions, output: &Path) -> Result<PathBuf> {
-            self.log("crop".into());
+        fn crop(&self, _: &Job, options: &ConversionOptions, output: &Path) -> Result<PathBuf> {
+            let keys = if options.keys.is_some() { " keys" } else { "" };
+            self.log(format!("crop{keys}"));
             fs::write(output, "cropped")?;
             Ok(output.into())
         }
         fn convert(&self, _: &Job, options: &ConversionOptions, output: &Path) -> Result<PathBuf> {
             self.log(format!(
-                "convert {} {}..{} crop={}",
+                "convert {} {}..{} crop={}{}",
                 options.format.id(),
                 options.start,
                 options.end,
-                options.should_crop
+                options.should_crop,
+                if options.keys.is_some() { " keys" } else { "" }
             ));
             if let Some(gate) = &self.gate {
                 let _ = gate.lock().unwrap().recv();
@@ -337,6 +341,7 @@ pub mod tests {
             should_crop: true,
             mute: false,
             edit_service: None,
+            keys: None,
         }
     }
 
@@ -388,6 +393,25 @@ pub mod tests {
                 "convert gif 0..8 crop=false"
             ]
         );
+    }
+
+    /// A plugin can change the speed, and then the times of the keys no longer fit.
+    #[test]
+    fn keys_are_drawn_before_a_plugin_edits() {
+        let out = tempfile::tempdir().unwrap();
+        let engine = Arc::new(FakeEngine::default());
+        let mut job = job(engine.clone(), Target::Copy, true, out.path());
+        let options = &mut Arc::get_mut(&mut job).unwrap().request.options;
+        options.should_crop = false;
+        options.keys = Some(kap_core::keys::Overlay {
+            captions: Default::default(),
+            frame: (640, 480),
+            center: (0.5, 0.5),
+        });
+        job.run().unwrap();
+        let calls = engine.calls();
+        assert_eq!(calls[..2], ["crop keys", "edit Slow cropped"]);
+        assert_eq!(calls[3], "convert gif 0..8 crop=false");
     }
 
     #[test]

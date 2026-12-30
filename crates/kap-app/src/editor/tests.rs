@@ -1,7 +1,7 @@
 use super::*;
 use crate::{exports, state};
 use futures::FutureExt as _;
-use gpui::{AnyWindowHandle, Entity, TestAppContext, VisualTestContext};
+use gpui::{AnyWindowHandle, Entity, MouseButton, TestAppContext, VisualTestContext};
 use gpui_component::Root;
 use kap_core::VideoInfo;
 
@@ -15,6 +15,13 @@ fn setup(cx: &mut TestAppContext) {
 
 /// An editor whose file is missing: everything but the picture works.
 fn editor(cx: &mut TestAppContext) -> (Entity<view::Editor>, &mut VisualTestContext) {
+    editor_with(Vec::new(), cx)
+}
+
+fn editor_with(
+    captions: Vec<kap_core::keys::Caption>,
+    cx: &mut TestAppContext,
+) -> (Entity<view::Editor>, &mut VisualTestContext) {
     setup(cx);
     let info = VideoInfo {
         width: 1280,
@@ -28,7 +35,10 @@ fn editor(cx: &mut TestAppContext) -> (Entity<view::Editor>, &mut VisualTestCont
     let window = cx.add_window(|window, cx| {
         let file = PathBuf::from("/missing/clip.mp4");
         let source = Source::new(file.clone(), false);
-        let view = cx.new(|cx| view::Editor::new(file, "Clip".into(), info, source, window, cx));
+        let view = cx.new(|cx| {
+            let captions = captions.clone();
+            view::Editor::new(file, "Clip".into(), info, source, captions, window, cx)
+        });
         editor = Some(view.clone());
         Root::new(view, window, cx)
     });
@@ -210,4 +220,55 @@ fn windows_fit_small_screens() {
         content_size(size(px(800.), px(500.))),
         size(px(800.), px(500.))
     );
+}
+
+#[gpui::test]
+fn keys_can_be_moved_and_hidden(cx: &mut TestAppContext) {
+    let caption = kap_core::keys::Caption {
+        start: 0.,
+        end: 10.,
+        text: "a".into(),
+    };
+    let (editor, cx) = editor_with(vec![caption], cx);
+    let draw = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.debug_bounds("keys")
+    };
+    let exported = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let options = editor.read(cx).options.read(cx).conversion(cx);
+            options.keys.map(|keys| keys.center)
+        })
+    };
+    let before = draw(cx).unwrap();
+    assert_eq!(exported(cx), Some((0.5, 0.85)));
+
+    // To the top left, further than the video goes.
+    let none = gpui::Modifiers::default();
+    cx.simulate_mouse_down(before.center(), MouseButton::Left, none);
+    let target = gpui::point(px(-50.), px(-50.));
+    cx.simulate_mouse_move(target, MouseButton::Left, none);
+    cx.simulate_mouse_up(target, MouseButton::Left, none);
+    let after = draw(cx).unwrap();
+    assert_eq!(after.size, before.size);
+    assert!(after.left() < before.left() && after.top() < before.top());
+    let center = exported(cx).unwrap();
+    assert!(center.0 < 0.1 && center.1 < 0.1, "{center:?}");
+    // Moving the pointer without the button does nothing, and the place is remembered.
+    cx.simulate_mouse_move(before.center(), None, none);
+    assert_eq!(draw(cx), Some(after));
+    cx.update(|_, cx| assert_eq!(state::settings(cx).keys_position, center));
+
+    let keys = cx.update(|_, cx| editor.read(cx).keys.clone());
+    cx.update(|_, cx| keys.update(cx, |keys, cx| keys.toggle(cx)));
+    assert_eq!(draw(cx), None);
+    assert_eq!(exported(cx), None);
+    cx.update(|_, cx| {
+        keys.update(cx, |keys, cx| {
+            keys.toggle(cx);
+            keys.reset_position(cx);
+        })
+    });
+    assert_eq!(draw(cx), Some(before));
 }

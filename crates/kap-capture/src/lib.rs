@@ -44,6 +44,8 @@ pub struct Capabilities {
     pub region_selection: bool,
     pub window_list: bool,
     pub highlight_clicks: bool,
+    /// See [`with_keys`].
+    pub record_keys: bool,
     pub pause: bool,
 }
 
@@ -60,6 +62,7 @@ pub trait Recording: Send {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod child;
 
+mod keys;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "linux")]
@@ -113,4 +116,22 @@ pub fn recover(output: &std::path::Path) -> Result<bool> {
 /// Blocks until the first frame is being recorded.
 pub fn start(options: CaptureOptions) -> Result<Box<dyn Recording>> {
     platform::start(options)
+}
+
+/// Whether Kap may see key presses in other apps.
+pub fn keys_permission() -> Permission {
+    keys::platform::permission()
+}
+/// Shows the OS prompt when the OS allows it.
+pub fn request_keys_permission() -> Permission {
+    keys::platform::request_permission()
+}
+pub fn open_keys_settings() -> Result<()> {
+    keys::platform::open_settings()
+}
+/// Also keeps the keys that are pressed from now on in a file next to the recording, see
+/// `kap_core::keys`. Call it with a recording that just started. When Kap may not see the keys,
+/// the recording goes on without them.
+pub fn with_keys(recording: Box<dyn Recording>) -> Box<dyn Recording> {
+    keys::record(recording)
 }

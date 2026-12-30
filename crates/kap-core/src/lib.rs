@@ -8,6 +8,7 @@ pub mod ffmpeg;
 pub mod gif_estimate;
 pub mod history;
 pub mod hw;
+pub mod keys;
 pub mod paths;
 mod process;
 pub mod settings;

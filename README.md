@@ -87,6 +87,7 @@ The packages for all systems are on the [releases](https://github.com/dalisoft/k
 ### New features
 
 - Crash recovery: an interrupted recording is put back together at the next start.
+- On macOS, the keys you press can be shown on the video. Drag them to any place in the editor, or hide them before you export. Turn it on in Preferences. macOS hides what you type into password fields, but not into a terminal.
 - An estimate of the GIF size before you export, made from short sample encodes.
 - H.265 recordings and videos open in the editor, and trimmed exports start at the trimmed part instead of decoding everything before it.
 - Every finished export can be copied to the clipboard, whatever its format.

@@ -16,7 +16,7 @@ use gpui_component::{
     menu::{DropdownMenu, PopupMenuItem},
     notification::Notification,
 };
-use kap_capture::AudioInput;
+use kap_capture::{AudioInput, Permission};
 use kap_core::{
     hw::{Backend, Hardware},
     settings::Settings,
@@ -42,6 +42,8 @@ pub struct General {
     /// `None` until detection ends.
     hardware: Option<Hardware>,
     microphones: Option<Vec<AudioInput>>,
+    /// Kap records keys but may not see them.
+    keys_denied: bool,
     shortcut: Entity<ShortcutInput>,
 }
 
@@ -125,12 +127,73 @@ impl General {
             },
         )
         .detach();
-        Self {
+        // Coming back from System Settings.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.check_keys(false, window, cx);
+            }
+        })
+        .detach();
+        let mut this = Self {
             capabilities: kap_capture::capabilities(),
             hardware: None,
             microphones: None,
+            keys_denied: false,
             shortcut,
+        };
+        this.check_keys(false, window, cx);
+        this
+    }
+
+    /// Looks whether Kap may see key presses, and asks the system for it when `ask` is set.
+    fn check_keys(&mut self, ask: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.capabilities.record_keys || !state::settings(cx).record_keys {
+            return;
         }
+        background(
+            window,
+            cx,
+            move || {
+                if ask {
+                    kap_capture::request_keys_permission()
+                } else {
+                    kap_capture::keys_permission()
+                }
+            },
+            move |this, permission, window, cx| {
+                this.keys_denied = permission == Permission::Denied;
+                if ask && this.keys_denied {
+                    // The system asks only once, and its question leads to the same place.
+                    Self::open_keys_settings(window, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+    }
+
+    fn open_keys_settings(window: &mut Window, cx: &mut Context<Self>) {
+        background(
+            window,
+            cx,
+            kap_capture::open_keys_settings,
+            |_, result, window, cx| {
+                if let Err(error) = result {
+                    window.push_notification(Notification::error(error.to_string()), cx);
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// Leads to the system's settings while Kap can't see the keys.
+    fn keys_link(cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id("keys-settings")
+            .cursor_pointer()
+            .text_color(palette(cx).kap)
+            .child("Allow Kap in System Settings › Input Monitoring, then restart Kap")
+            .on_click(cx.listener(|_, _, window, cx| Self::open_keys_settings(window, cx)))
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -289,6 +352,26 @@ impl Render for General {
                         )
                         .disabled(!settings.show_cursor),
                     ),
+                )
+            })
+            .when(self.capabilities.record_keys, |list| {
+                let denied = settings.record_keys && self.keys_denied;
+                list.child(
+                    Item::new()
+                        .title("Show key presses")
+                        .subtitle("Show what you type in new Kaptures")
+                        .subtitle("Hides password fields, but not passwords typed in a terminal")
+                        .when(denied, |item| item.subtitle(Self::keys_link(cx)))
+                        .control(
+                            Switch::new("keys", "Show key presses")
+                                .checked(settings.record_keys)
+                                .on_change(cx.listener(|this, on: &bool, window, cx| {
+                                    let on = *on;
+                                    state::update_settings(cx, |s| s.record_keys = on);
+                                    this.keys_denied = false;
+                                    this.check_keys(true, window, cx);
+                                })),
+                        ),
                 )
             })
             .child(

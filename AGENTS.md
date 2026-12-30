@@ -19,6 +19,7 @@ Don't change these without asking.
 | Launch | Unlike Kap 3, Kap starts in the menu bar or tray and opens nothing, also after an update or when it is opened again. Only a click on the icon, the shortcut or a menu opens the selection. Without a tray, as on some Linux desktops, it opens at launch |
 | Full screen | Unlike in Kap 3, a drag on the full screen selects a part of it, and the size button works there too |
 | Clicks | On macOS, Kap draws the circle of Kap 3 itself: 44 points wide, black with white edges, around the tip of the pointer. The one that macOS draws is smaller and off center |
+| Key presses | Not in Kap 3. Off by default, and only on macOS so far, which asks for Input Monitoring. They are kept next to the recording, readable only by the user, and never in its picture: the editor moves or hides them, and exports draw them |
 | Recording | 30 fps by default, 60 fps is optional |
 | Exporting | 30 fps until another rate is chosen for the format, also from a 60 fps recording. At most 4K (3840 x 2160) until another size is chosen, also from a larger display |
 | Hardware encoding and decoding | Both on by default, as two separate switches in Preferences |

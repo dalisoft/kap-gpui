@@ -8,6 +8,7 @@ pub trait Backend: Send + Sync {
     fn permission(&self) -> Permission;
     fn request_permission(&self) -> Permission;
     fn open_permission_settings(&self) -> Result<()>;
+    fn keys_permission(&self) -> Permission;
     fn displays(&self) -> Result<Vec<Display>>;
     fn start(&self, options: CaptureOptions) -> Result<Box<dyn Recording>>;
 }
@@ -23,6 +24,9 @@ impl Backend for System {
     }
     fn open_permission_settings(&self) -> Result<()> {
         kap_capture::open_permission_settings()
+    }
+    fn keys_permission(&self) -> Permission {
+        kap_capture::keys_permission()
     }
     fn displays(&self) -> Result<Vec<Display>> {
         kap_capture::displays()
@@ -54,6 +58,7 @@ pub mod fake {
     #[derive(Default)]
     pub struct Fake {
         pub denied: AtomicBool,
+        pub keys_denied: AtomicBool,
         pub fail_start: AtomicBool,
         pub fail_recording: Arc<AtomicBool>,
         pub started: AtomicUsize,
@@ -76,6 +81,13 @@ pub mod fake {
         }
         fn open_permission_settings(&self) -> Result<()> {
             Ok(())
+        }
+        fn keys_permission(&self) -> Permission {
+            if self.keys_denied.load(Ordering::SeqCst) {
+                Permission::Denied
+            } else {
+                Permission::Granted
+            }
         }
         fn displays(&self) -> Result<Vec<Display>> {
             Ok(Vec::new())

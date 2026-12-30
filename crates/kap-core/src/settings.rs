@@ -13,6 +13,9 @@ pub struct Settings {
     pub kaptures_dir: PathBuf,
     pub show_cursor: bool,
     pub highlight_clicks: bool,
+    pub record_keys: bool,
+    /// Where the editor shows them: the middle, as fractions of the video.
+    pub keys_position: (f64, f64),
     pub record60fps: bool,
     pub loop_exports: bool,
     pub hardware_encode: bool,
@@ -40,6 +43,8 @@ impl Default for Settings {
             kaptures_dir: paths::default_kaptures_dir(),
             show_cursor: true,
             highlight_clicks: false,
+            record_keys: false,
+            keys_position: (0.5, 0.85),
             record60fps: false,
             loop_exports: true,
             hardware_encode: true,
