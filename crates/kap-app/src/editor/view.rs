@@ -18,10 +18,10 @@ use crate::{
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, BoxShadow, ClickEvent, Context, DispatchPhase,
-    Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, ScrollEvent, SharedString,
-    Size, Task, Window, canvas, div, img, linear_color_stop, linear_gradient, prelude::*, px,
-    relative, rgb,
+    Entity, EntityId, FocusHandle, Focusable, Global, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, ScrollEvent,
+    SharedString, Size, Task, Window, canvas, div, img, linear_color_stop, linear_gradient,
+    prelude::*, px, relative, rgb,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable, StyledExt, WindowExt, h_flex, native_menu::NativeMenu,
@@ -29,6 +29,7 @@ use gpui_component::{
 };
 use kap_core::{VideoInfo, keys::Caption};
 use std::{
+    collections::HashSet,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -206,6 +207,11 @@ impl Editor {
         });
         // On macOS, a dot in the close button.
         window.set_window_edited(is_new_recording(&file, cx));
+        let id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.default_global::<Asking>().0.remove(&id);
+        })
+        .detach();
         window.focus(&focus, cx);
         player.update(cx, |player, cx| player.request_still(window, cx));
         Self {
@@ -244,6 +250,7 @@ impl Editor {
     /// discarded. Closes the window itself after the answers.
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.closing {
+            is_asking(cx);
             return false;
         }
         let exporting = matches!(&self.showing, Showing::Conversion(conversion)
@@ -272,6 +279,17 @@ impl Editor {
         })
     }
 
+    fn set_closing(&mut self, closing: bool, cx: &mut Context<Self>) {
+        self.closing = closing;
+        let id = cx.entity_id();
+        let asking = &mut cx.default_global::<Asking>().0;
+        if closing {
+            asking.insert(id);
+        } else {
+            asking.remove(&id);
+        }
+    }
+
     /// Closes the window after the answers. Returns whether it did.
     fn close(
         &mut self,
@@ -280,7 +298,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
-        self.closing = true;
+        self.set_closing(true, cx);
         cx.spawn_in(window, async move |this, cx| {
             let answers = async {
                 if tell {
@@ -305,8 +323,8 @@ impl Editor {
                         )
                     })?;
                     if answer.await != Some(1) {
-                        return this.update(cx, |this, _| {
-                            this.closing = false;
+                        return this.update(cx, |this, cx| {
+                            this.set_closing(false, cx);
                             false
                         });
                     }
@@ -1143,6 +1161,22 @@ pub fn request_close(window: &mut Window, cx: &mut gpui::App) {
     if may_close {
         window.remove_window();
     }
+}
+
+/// Editors with an open question about closing them.
+#[derive(Default)]
+struct Asking(HashSet<EntityId>);
+impl Global for Asking {}
+
+/// Whether an editor waits for the answer to a question about closing it. Brings the question
+/// forward.
+pub fn is_asking(cx: &mut gpui::App) -> bool {
+    let asking = !cx.default_global::<Asking>().0.is_empty();
+    if asking {
+        // Later, because this may come from one of the windows.
+        cx.defer(dialog::show_open);
+    }
+    asking
 }
 
 /// Closes the editors of new recordings one after the other, asking each time. Returns false as

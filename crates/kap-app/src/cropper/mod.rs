@@ -95,6 +95,10 @@ pub fn toggle(cx: &mut App) {
 
 /// Opens the selection overlay unless something is being recorded. Needs no permission.
 pub fn open(cx: &mut App) {
+    // As in Kap 3. The selection would cover the question.
+    if crate::editor::is_asking(cx) {
+        return;
+    }
     // Wayland neither places windows nor lets them cover a display.
     let overlays =
         kap_capture::capabilities().region_selection && cx.compositor_name() != "Wayland";

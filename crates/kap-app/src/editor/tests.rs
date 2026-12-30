@@ -156,9 +156,22 @@ fn closing_a_new_recording_asks_first(cx: &mut TestAppContext) {
     };
     // The system's close button, twice.
     for _ in 0..2 {
+        cx.update(|window, _| window.activate_window());
         assert!(!cx.simulate_close());
         cx.run_until_parked();
+        let active = cx.update(|_, cx| cx.active_window());
+        assert!(
+            active.is_some_and(|active| active != editor),
+            "the question is in front"
+        );
     }
+    // The selection would cover the question.
+    cx.update(|_, cx| {
+        crate::recorder::init(cx);
+        crate::cropper::open(cx);
+    });
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| crate::cropper::is_open(cx)));
     answer("escape", cx);
     assert_eq!(cx.windows(), [editor]);
 
@@ -166,6 +179,7 @@ fn closing_a_new_recording_asks_first(cx: &mut TestAppContext) {
     cx.run_until_parked();
     answer("enter", cx);
     assert!(cx.windows().is_empty());
+    assert!(!cx.cx.update(is_asking));
 }
 
 #[gpui::test]

@@ -196,10 +196,21 @@ pub fn ask(
     let detail_height = (DETAIL_LINE * lines(&detail, 11.25, cx) as f32).min(400.);
     // Padding above, between and around the buttons, which are 25 high.
     let height = (24. + title_height + 8. + detail_height + 16. + 25. + 16.).max(MIN_HEIGHT);
-    let bounds = Bounds::centered(None, size(px(WIDTH), px(height)), cx);
+    // Where the user just clicked, which may not be the main display.
+    let display = crate::native::pointer_display()
+        .and_then(|id| {
+            cx.displays()
+                .into_iter()
+                .find(|display| u64::from(display.id()) == id)
+        })
+        .map(|display| display.id());
+    let bounds = Bounds::centered(display, size(px(WIDTH), px(height)), cx);
     let buttons = buttons.iter().map(|label| (*label).into()).collect();
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id: display,
+        // macOS decides about the desktop when it shows the window, so `bring_forward` does that.
+        show: cfg!(not(target_os = "macos")),
         titlebar: Some(TitlebarOptions {
             // The original's title bar is empty, but others name the window after it.
             title: Some(if cfg!(target_os = "macos") { "" } else { "Kap" }.into()),
@@ -224,14 +235,37 @@ pub fn ask(
         focus.focus(window, cx);
         cx.new(|cx| Root::new(view, window, cx))
     });
-    cx.spawn(async move |_| {
-        if let Err(error) = opened.await {
-            log::error!("Could not show a message: {error}");
-        }
+    cx.spawn(async move |cx| match opened.await {
+        Ok(window) => cx.update(|cx| {
+            let _ = window.update(cx, |_, window, _| bring_forward(window));
+        }),
+        Err(error) => log::error!("Could not show a message: {error}"),
     })
     .detach();
     cx.activate(true);
     cx.background_spawn(async move { answered.recv().await.ok() })
+}
+
+/// An unseen question would block the window it is about.
+fn bring_forward(window: &mut Window) {
+    window.activate_window();
+    #[cfg(target_os = "macos")]
+    if let Some(window) = crate::native::NativeWindow::of(window) {
+        window.keep_visible();
+    }
+}
+
+/// Shows the open questions again, for a user who overlooked them.
+pub fn show_open(cx: &mut App) {
+    for window in cx.windows() {
+        let _ = window.update(cx, |_, window, cx| {
+            let root = window.root::<Root>().flatten();
+            if root.is_some_and(|root| root.read(cx).view().clone().downcast::<Dialog>().is_ok()) {
+                bring_forward(window);
+            }
+        });
+    }
+    cx.activate(true);
 }
 
 pub fn error(title: impl Into<SharedString>, detail: impl Into<SharedString>, cx: &mut App) {

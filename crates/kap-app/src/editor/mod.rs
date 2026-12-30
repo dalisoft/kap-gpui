@@ -13,7 +13,7 @@ mod timeline;
 mod view;
 pub mod widgets;
 
-pub use view::discard_all;
+pub use view::{discard_all, is_asking};
 
 use crate::ui::{
     frame::Source,

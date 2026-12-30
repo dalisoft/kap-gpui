@@ -27,6 +27,14 @@ impl NativeWindow {
         self.0.show_inactive();
     }
 
+    /// Shows a floating window in front of everything, also above an app in full screen and while
+    /// another app is active. By default, macOS opens it on the desktop behind the first and hides
+    /// it for the second.
+    #[cfg(target_os = "macos")]
+    pub fn keep_visible(&self) {
+        self.0.keep_visible();
+    }
+
     /// Gives keyboard input to windows the window manager doesn't manage.
     pub fn take_keyboard(&self) {
         self.0.take_keyboard();
@@ -181,6 +189,19 @@ mod imp {
             if let Some(view) = self.0.contentView() {
                 view.setNeedsDisplay(true);
             }
+        }
+
+        pub fn keep_visible(&self) {
+            let window = &self.0;
+            window.setHidesOnDeactivate(false);
+            // Without this style, macOS leaves the window on the desktop behind another app's full
+            // screen, whatever the behavior says.
+            window.setStyleMask(window.styleMask() | NSWindowStyleMask::NonactivatingPanel);
+            window.setCollectionBehavior(
+                NSWindowCollectionBehavior::MoveToActiveSpace
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
+            );
+            self.show_inactive();
         }
 
         pub fn take_keyboard(&self) {}
