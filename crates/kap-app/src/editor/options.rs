@@ -551,7 +551,8 @@ impl Options {
                     })
                 })
                 .await;
-            let Ok(answer) = cx.update(|_, cx| cx.prompt_for_new_path(&dir, Some(&name))) else {
+            let Ok(answer) = cx.update(|window, cx| dialog::save_file(&dir, &name, window, cx))
+            else {
                 return;
             };
             let answer = answer.await;
@@ -559,7 +560,7 @@ impl Options {
                 this.asking = false;
                 cx.notify();
                 match answer {
-                    Ok(Ok(Some(path))) => {
+                    Ok(Some(path)) => {
                         let path = save::with_extension(path, extension);
                         if let Some(folder) = path.parent() {
                             cx.set_global(LastFolder(folder.into()));
@@ -570,10 +571,8 @@ impl Options {
                             .unwrap_or_else(|| this.title.to_string());
                         this.add_export(Target::SaveToDisk(path), title, cx);
                     }
-                    Ok(Err(error)) => {
-                        dialog::error("Could not open the save dialog.", error.to_string(), cx)
-                    }
-                    Ok(Ok(None)) | Err(_) => {}
+                    Err(error) => dialog::error("Could not open the save dialog.", error, cx),
+                    Ok(None) => {}
                 }
             });
         })

@@ -2,8 +2,16 @@
 //! with events that GPUI handles right away.
 #[cfg(target_os = "macos")]
 use crate::commands::{Command, Entry};
+#[cfg(target_os = "macos")]
+use async_channel::Receiver;
 use kap_core::Rect;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+#[cfg(target_os = "macos")]
+use std::path::{Path, PathBuf};
+
+/// What the user chose in a file dialog, `None` after Cancel. An error if it could not be shown.
+#[cfg(target_os = "macos")]
+pub type Chosen = Result<Option<PathBuf>, ()>;
 
 /// The OS window behind a GPUI window.
 pub struct NativeWindow(imp::Window);
@@ -33,6 +41,18 @@ impl NativeWindow {
     #[cfg(target_os = "macos")]
     pub fn keep_visible(&self) {
         self.0.keep_visible();
+    }
+
+    /// Asks for a new file in a sheet of the window.
+    #[cfg(target_os = "macos")]
+    pub fn save_file(&self, dir: &Path, name: &str) -> Option<Receiver<Chosen>> {
+        self.0.save_file(dir, name)
+    }
+
+    /// Asks for a folder in a sheet of the window. `button` is what confirms it.
+    #[cfg(target_os = "macos")]
+    pub fn choose_folder(&self, button: &str) -> Option<Receiver<Chosen>> {
+        self.0.choose_folder(button)
     }
 
     /// Gives keyboard input to windows the window manager doesn't manage.
@@ -113,21 +133,23 @@ pub fn close_key_window() {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{Command, Entry, RawWindowHandle};
+    use super::{Chosen, Command, Entry, Path, RawWindowHandle, Receiver};
+    use kap_capture::block2::RcBlock;
     use objc2::{
-        DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
-        runtime::AnyObject, sel,
+        DefinedClass as _, MainThreadMarker, MainThreadOnly, class, define_class, msg_send,
+        rc::Retained, runtime::AnyObject, sel,
     };
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
         NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem,
-        NSRunningApplication, NSScreen, NSScreenSaverWindowLevel, NSView, NSWindow,
+        NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel,
+        NSRunningApplication, NSSavePanel, NSScreen, NSScreenSaverWindowLevel, NSView, NSWindow,
         NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowSharingType,
         NSWindowStyleMask, NSWorkspace,
     };
     use objc2_foundation::{
         NSCopying as _, NSDictionary, NSNumber, NSObject, NSPoint, NSPointInRect, NSSize, NSString,
-        ns_string,
+        NSURL, ns_string,
     };
     use std::cell::Cell;
 
@@ -202,6 +224,49 @@ mod imp {
                     | NSWindowCollectionBehavior::FullScreenAuxiliary,
             );
             self.show_inactive();
+        }
+
+        pub fn save_file(&self, dir: &Path, name: &str) -> Option<Receiver<Chosen>> {
+            // SAFETY: we are on the main thread. AppKit may answer nil, whatever the bindings say.
+            let panel: Option<Retained<NSSavePanel>> =
+                unsafe { msg_send![class!(NSSavePanel), savePanel] };
+            let panel = panel?;
+            panel.setDirectoryURL(NSURL::from_directory_path(dir).as_deref());
+            panel.setNameFieldStringValue(&NSString::from_str(name));
+            Some(self.show_sheet(panel))
+        }
+
+        pub fn choose_folder(&self, button: &str) -> Option<Receiver<Chosen>> {
+            // SAFETY: as above.
+            let panel: Option<Retained<NSOpenPanel>> =
+                unsafe { msg_send![class!(NSOpenPanel), openPanel] };
+            let panel = panel?;
+            panel.setCanChooseFiles(false);
+            panel.setCanChooseDirectories(true);
+            panel.setCanCreateDirectories(true);
+            panel.setPrompt(Some(&NSString::from_str(button)));
+            Some(self.show_sheet(panel.into_super()))
+        }
+
+        /// A sheet is always where its window is. As a window of its own, macOS may never show the
+        /// panel while another app is in full screen.
+        fn show_sheet(&self, panel: Retained<NSSavePanel>) -> Receiver<Chosen> {
+            let (answer, answered) = async_channel::bounded(1);
+            let handler = RcBlock::new({
+                let panel = panel.clone();
+                move |response: NSModalResponse| {
+                    let chosen = if response == NSModalResponseOK {
+                        Ok(panel.URL().and_then(|url| url.to_file_path()))
+                    } else if response == NSModalResponseCancel {
+                        Ok(None)
+                    } else {
+                        Err(())
+                    };
+                    let _ = answer.try_send(chosen);
+                }
+            });
+            panel.beginSheetModalForWindow_completionHandler(&self.0, &handler);
+            answered
         }
 
         pub fn take_keyboard(&self) {}

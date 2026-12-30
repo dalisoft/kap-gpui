@@ -1,7 +1,7 @@
 //! The General tab.
 
 use crate::{
-    state,
+    dialog, state,
     ui::{
         controls::{self, Button, Item, Switch},
         icons::icon,
@@ -10,7 +10,7 @@ use crate::{
         window::{background, observe_settings},
     },
 };
-use gpui::{Context, Entity, PathPromptOptions, Render, Window, div, prelude::*, px};
+use gpui::{Context, Entity, Render, Window, div, prelude::*, px};
 use gpui_component::{
     WindowExt,
     menu::{DropdownMenu, PopupMenuItem},
@@ -197,25 +197,18 @@ impl General {
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Save Kaptures here".into()),
-        });
+        let answer = dialog::choose_folder("Save Kaptures here", window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             let _ = this.update_in(cx, |_, window, cx| match answer {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        state::update_settings(cx, |settings| settings.kaptures_dir = path);
-                    }
+                Ok(Some(path)) => {
+                    state::update_settings(cx, |settings| settings.kaptures_dir = path);
                 }
-                Ok(Err(error)) => window.push_notification(
+                Err(error) => window.push_notification(
                     Notification::error(format!("Could not open the folder dialog: {error}")),
                     cx,
                 ),
-                Ok(Ok(None)) | Err(_) => {}
+                Ok(None) => {}
             });
         })
         .detach();

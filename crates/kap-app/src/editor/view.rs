@@ -539,11 +539,12 @@ impl Editor {
             .extension()
             .map_or("mp4".to_owned(), |ext| ext.to_string_lossy().into_owned());
         let dir = crate::state::settings(cx).kaptures_dir.clone();
-        let answer = cx.prompt_for_new_path(&dir, Some(&save::with_title(&self.title, &extension)));
+        let answer =
+            dialog::save_file(&dir, &save::with_title(&self.title, &extension), window, cx);
         let source = self.file.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = match answer.await {
-                Ok(Ok(Some(path))) => {
+                Ok(Some(path)) => {
                     let target = save::with_extension(path, &extension);
                     cx.background_spawn(async move {
                         save::save_as(&source, &target, &source, &Default::default())
@@ -552,8 +553,8 @@ impl Editor {
                     .map(|_| ())
                     .map_err(|error| error.to_string())
                 }
-                Ok(Err(error)) => Err(error.to_string()),
-                Ok(Ok(None)) | Err(_) => return,
+                Err(error) => Err(error),
+                Ok(None) => return,
             };
             if let Err(error) = result {
                 let _ = this.update(cx, |_, cx| {
@@ -572,17 +573,17 @@ impl Editor {
             .map_or(0, |time| time.as_secs());
         // Named like a recording made now, but for the first word.
         let name = kap_core::history::timestamped_name(now).replacen("Kapture", "Snapshot", 1);
-        let answer = cx.prompt_for_new_path(&dir, Some(&format!("{name}.jpg")));
+        let answer = dialog::save_file(&dir, &format!("{name}.jpg"), window, cx);
         let file = self.file.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = match answer.await {
-                Ok(Ok(Some(path))) => {
+                Ok(Some(path)) => {
                     let target = save::with_extension(path, "jpg");
                     cx.background_spawn(async move { snapshot(&file, time, &target) })
                         .await
                 }
-                Ok(Err(error)) => Err(error.to_string()),
-                Ok(Ok(None)) | Err(_) => return,
+                Err(error) => Err(error),
+                Ok(None) => return,
             };
             if let Err(error) = result {
                 let _ = this.update(cx, |_, cx| {

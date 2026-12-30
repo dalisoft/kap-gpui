@@ -5,10 +5,11 @@ use crate::ui::{
 };
 use gpui::{
     App, Bounds, Context, FocusHandle, FontWeight, IndentAdjustment, KeyDownEvent, LineFragment,
-    Role, SharedString, Task, TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions,
-    div, font, img, prelude::*, px, size,
+    PathPromptOptions, Role, SharedString, Task, TitlebarOptions, Window, WindowBounds, WindowKind,
+    WindowOptions, div, font, img, prelude::*, px, size,
 };
 use gpui_component::Root;
+use std::path::{Path, PathBuf};
 
 /// The original's smallest window, the title bar of macOS included.
 const WIDTH: f32 = 420.;
@@ -244,6 +245,66 @@ pub fn ask(
     .detach();
     cx.activate(true);
     cx.background_spawn(async move { answered.recv().await.ok() })
+}
+
+/// Asks for a new file. `None` means that the user canceled.
+pub fn save_file(
+    dir: &Path,
+    name: &str,
+    window: &Window,
+    cx: &App,
+) -> Task<Result<Option<PathBuf>, String>> {
+    #[cfg(target_os = "macos")]
+    if let Some(window) = crate::native::NativeWindow::of(window) {
+        let (dir, name) = (dir.to_owned(), name.to_owned());
+        return cx.spawn(async move |_| sheet_answer(window.save_file(&dir, &name)).await);
+    }
+    let _ = window;
+    let answer = cx.prompt_for_new_path(dir, Some(name));
+    cx.background_spawn(async move {
+        match answer.await {
+            Ok(chosen) => chosen.map_err(|error| error.to_string()),
+            Err(_) => Ok(None),
+        }
+    })
+}
+
+/// Asks for a folder. `button` is what confirms it.
+pub fn choose_folder(
+    button: &'static str,
+    window: &Window,
+    cx: &App,
+) -> Task<Result<Option<PathBuf>, String>> {
+    #[cfg(target_os = "macos")]
+    if let Some(window) = crate::native::NativeWindow::of(window) {
+        return cx.spawn(async move |_| sheet_answer(window.choose_folder(button)).await);
+    }
+    let _ = window;
+    let answer = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some(button.into()),
+    });
+    cx.background_spawn(async move {
+        match answer.await {
+            Ok(Ok(chosen)) => Ok(chosen.and_then(|paths| paths.into_iter().next())),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Ok(None),
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+async fn sheet_answer(
+    sheet: Option<async_channel::Receiver<crate::native::Chosen>>,
+) -> Result<Option<PathBuf>, String> {
+    let failed = || "macOS did not show it.".to_owned();
+    match sheet.ok_or_else(failed)?.recv().await {
+        Ok(chosen) => chosen.map_err(|()| failed()),
+        // Its window was closed.
+        Err(_) => Ok(None),
+    }
 }
 
 /// An unseen question would block the window it is about.

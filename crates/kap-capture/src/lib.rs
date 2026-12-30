@@ -59,6 +59,10 @@ pub trait Recording: Send {
     fn stop(self: Box<Self>) -> Result<PathBuf>;
 }
 
+/// For the callbacks of AppKit in the app.
+#[cfg(target_os = "macos")]
+pub use block2;
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod child;
 
