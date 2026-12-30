@@ -338,6 +338,29 @@ jobs:
       - find-earlier-pass
       - check
       - remember-pass
+      - run:
+          name: Import macOS signing certificate
+          command: |
+            if [ -z "${MACOS_CERT_P12_BASE64:-}" ] || [ -z "${KAP_SIGN_IDENTITY:-}" ]; then
+              echo "There is no certificate, so the app will be signed ad hoc"
+              echo 'unset KAP_SIGN_IDENTITY' >>"$BASH_ENV"
+              exit
+            fi
+            keychain=/tmp/build.keychain-db
+            password=$(openssl rand -hex 16)
+            certificate=$(mktemp)
+            trap 'rm -f "$certificate"' EXIT
+            security create-keychain -p "$password" "$keychain"
+            security set-keychain-settings "$keychain" # Never lock it.
+            security unlock-keychain -p "$password" "$keychain"
+            echo "$MACOS_CERT_P12_BASE64" | base64 -D >"$certificate"
+            security import "$certificate" -f pkcs12 -k "$keychain" -P "$MACOS_CERT_PASSWORD" \
+              -T /usr/bin/codesign -T /usr/bin/security
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+            # codesign only looks in the listed keychains.
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            # Without -v, because nobody trusts a self-signed certificate here. It can sign anyway.
+            security find-identity -p codesigning "$keychain" | grep -F -m 1 "\"$KAP_SIGN_IDENTITY\""
       - package: { targets: aarch64-apple-darwin x86_64-apple-darwin }
       - run: mv packages/*-x86_64.dmg packages/Kap-x64.dmg
       - run: mv packages/*-aarch64.dmg packages/Kap-arm64.dmg
