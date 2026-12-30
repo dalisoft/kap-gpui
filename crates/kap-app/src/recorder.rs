@@ -536,7 +536,7 @@ async fn finish(cx: &mut AsyncApp) {
         if let (Some((file, name)), false) = (opened, quitting) {
             // Hooks may still run, and the overlay would cover the editor until they are done.
             cropper::close(cx);
-            editor::open(file, name, cx);
+            editor::open_recording(file, name, cx);
         }
     });
     if !hooks_done {

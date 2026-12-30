@@ -128,6 +128,36 @@ fn escape_closes_the_window(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn closing_a_new_recording_asks_first(cx: &mut TestAppContext) {
+    let (_, cx) = editor(cx);
+    let editor = cx.windows()[0];
+    cx.update(|_, cx| {
+        cx.default_global::<NewRecordings>()
+            .0
+            .insert("/missing/clip.mp4".into());
+    });
+    let answer = |key: &str, cx: &mut VisualTestContext| {
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 2, "one question, however often it was asked");
+        let dialog = windows.into_iter().find(|window| *window != editor);
+        VisualTestContext::from_window(dialog.unwrap(), cx).simulate_keystrokes(key);
+        cx.run_until_parked();
+    };
+    // The system's close button, twice.
+    for _ in 0..2 {
+        assert!(!cx.simulate_close());
+        cx.run_until_parked();
+    }
+    answer("escape", cx);
+    assert_eq!(cx.windows(), [editor]);
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    answer("enter", cx);
+    assert!(cx.windows().is_empty());
+}
+
+#[gpui::test]
 fn unreadable_file_opens_one_message(cx: &mut TestAppContext) {
     setup(cx);
     for _ in 0..2 {

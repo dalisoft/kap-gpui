@@ -3,7 +3,7 @@
 use super::{
     conversion::{self, Conversion, ConversionEvent},
     dimensions::Dimensions,
-    flags,
+    flags, is_new_recording,
     options::{Estimate, Options, OptionsEvent, has_sound},
     player::{Player, Preview},
     resize::resize,
@@ -111,6 +111,8 @@ pub struct Editor {
     editor_size: Option<Size<Pixels>>,
     /// Playback stopped only because the window lost focus.
     paused_by_blur: bool,
+    /// A question about closing the window is open.
+    closing: bool,
 }
 
 impl Focusable for Editor {
@@ -179,6 +181,8 @@ impl Editor {
             this.update(cx, |this, cx| this.may_close(window, cx))
                 .unwrap_or(true)
         });
+        // On macOS, a dot in the close button.
+        window.set_window_edited(is_new_recording(&file, cx));
         window.focus(&focus, cx);
         player.update(cx, |player, cx| player.request_still(window, cx));
         Self {
@@ -207,6 +211,7 @@ impl Editor {
             editor_size: None,
             // Starts playing as soon as the window becomes active.
             paused_by_blur: true,
+            closing: false,
         }
     }
 
@@ -214,24 +219,47 @@ impl Editor {
         self.next.is_none() && matches!(self.showing, Showing::Editor)
     }
 
-    /// Tells once that the export goes on without the window.
+    /// Tells once that the export goes on without the window, and asks before a new recording is
+    /// discarded. Closes the window itself after the answers.
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Showing::Conversion(conversion) = &self.showing else {
-            return true;
-        };
-        if !conversion.read(cx).in_progress() || flags::is_set(flags::BACKGROUND_CONVERSION, cx) {
+        if self.closing {
+            return false;
+        }
+        let exporting = matches!(&self.showing, Showing::Conversion(conversion)
+            if conversion.read(cx).in_progress());
+        let tell = exporting && !flags::is_set(flags::BACKGROUND_CONVERSION, cx);
+        let ask = is_new_recording(&self.file, cx);
+        if !tell && !ask {
             return true;
         }
-        flags::set(flags::BACKGROUND_CONVERSION, cx);
-        let answer = dialog::ask(
-            "Your export will continue in the background.",
-            "You can access it through the Export History window.",
-            &["OK"],
-            cx,
-        );
-        cx.spawn_in(window, async move |_, cx| {
-            answer.await;
-            let _ = cx.update(|window, _| window.remove_window());
+        self.closing = true;
+        cx.spawn_in(window, async move |this, cx| {
+            if tell {
+                let answer = cx.update(|_, cx| {
+                    flags::set(flags::BACKGROUND_CONVERSION, cx);
+                    dialog::ask(
+                        "Your export will continue in the background.",
+                        "You can access it through the Export History window.",
+                        &["OK"],
+                        cx,
+                    )
+                })?;
+                answer.await;
+            }
+            if ask {
+                let answer = cx.update(|_, cx| {
+                    dialog::ask(
+                        "Are you sure that you want to discard this recording?",
+                        "You will no longer be able to edit and export the original recording.",
+                        &["Cancel", "Discard"],
+                        cx,
+                    )
+                })?;
+                if answer.await != Some(1) {
+                    return this.update(cx, |this, _| this.closing = false);
+                }
+            }
+            cx.update(|window, _| window.remove_window())
         })
         .detach();
         false
@@ -373,7 +401,11 @@ impl Editor {
                 let time = player.time();
                 player.set_trim_end(time, window, cx);
             }),
-            "escape" => window.remove_window(),
+            "escape" => {
+                if self.may_close(window, cx) {
+                    window.remove_window();
+                }
+            }
             _ => return,
         }
         cx.stop_propagation();
