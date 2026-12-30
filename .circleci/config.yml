@@ -452,8 +452,8 @@ jobs:
       - check
       - remember-pass
       - run: choco install innosetup --version 6.7.1 -y --no-progress
-      # Optimizing all crates together took seven of the nine minutes here. Without it the installer is
-      # hardly larger (0.4 %).
+      # Optimizing all crates together took seven of the eight minutes here. Without it the zipped
+      # program is 1.6 % larger.
       - package:
           targets: x86_64-pc-windows-msvc
           profile: CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
