@@ -484,7 +484,11 @@ workflows:
       - lint
       - test: { requires: [lint] }
       - version: { requires: [test], filters: { branches: { only: main } } }
-      - build-macos: { requires: [version], filters: { branches: { only: main } } }
+      - build-macos:
+          requires: [version]
+          # Has the certificate for signing.
+          context: kap-gpui-release
+          filters: { branches: { only: main } }
       - build-linux: { requires: [version], filters: { branches: { only: main } } }
       - build-linux-arm64: { requires: [version], filters: { branches: { only: main } } }
       - build-windows: { requires: [version], filters: { branches: { only: main } } }
