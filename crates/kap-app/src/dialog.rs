@@ -5,8 +5,8 @@ use crate::ui::{
 };
 use gpui::{
     App, Bounds, Context, FocusHandle, FontWeight, IndentAdjustment, KeyDownEvent, LineFragment,
-    PathPromptOptions, Role, SharedString, Task, TitlebarOptions, Window, WindowBounds, WindowKind,
-    WindowOptions, div, font, img, prelude::*, px, size,
+    PathPromptOptions, Role, SharedString, Task, TextRun, TitlebarOptions, Window, WindowBounds,
+    WindowKind, WindowOptions, WindowTextSystem, div, font, img, prelude::*, px, size,
 };
 use gpui_component::Root;
 use std::path::{Path, PathBuf};
@@ -16,8 +16,11 @@ const WIDTH: f32 = 420.;
 const MIN_HEIGHT: f32 = 122.;
 /// The icon with its padding.
 const ICON_COLUMN: f32 = 106.;
-/// What is left for the text.
-const TEXT_WIDTH: f32 = WIDTH - ICON_COLUMN - 24.;
+/// Between the text or the buttons and the edge.
+const MARGIN: f32 = 24.;
+const BUTTON_TEXT: f32 = 12.5;
+const BUTTON_PADDING: f32 = 20.;
+const BUTTON_GAP: f32 = 16.;
 const DETAIL_LINE: f32 = 13.5;
 const TITLE_LINE: f32 = 15.;
 
@@ -51,10 +54,11 @@ impl Dialog {
             .role(Role::Button)
             .aria_label(label.clone())
             .flex_shrink_0()
-            .px(px(20.))
+            .debug_selector(|| format!("dialog-button-{index}"))
+            .px(px(BUTTON_PADDING))
             .py(px(4.))
             .rounded(px(4.))
-            .text_size(px(12.5))
+            .text_size(px(BUTTON_TEXT))
             .line_height(px(15.))
             .text_color(colors.title)
             .whitespace_nowrap()
@@ -108,7 +112,7 @@ impl Render for Dialog {
             .flex_1()
             .min_h_0()
             .pt(px(24.))
-            .pr(px(24.))
+            .pr(px(MARGIN))
             .child(
                 div()
                     .text_size(px(12.5))
@@ -158,9 +162,9 @@ impl Render for Dialog {
                             .flex()
                             .flex_shrink_0()
                             .justify_end()
-                            .gap(px(16.))
+                            .gap(px(BUTTON_GAP))
                             .pt(px(16.))
-                            .pr(px(24.))
+                            .pr(px(MARGIN))
                             .pb(px(16.))
                             .children(buttons),
                     ),
@@ -168,8 +172,31 @@ impl Render for Dialog {
     }
 }
 
-/// How many lines `text` takes in the dialog.
-fn lines(text: &str, size: f32, cx: &App) -> usize {
+/// How wide the window must be for all of its buttons.
+fn width_for(buttons: &[SharedString], cx: &App) -> f32 {
+    let text_system = WindowTextSystem::new(cx.text_system().clone());
+    let texts: f32 = buttons
+        .iter()
+        .map(|label| {
+            let run = TextRun {
+                len: label.len(),
+                font: font(".SystemUIFont"),
+                color: gpui::black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = text_system.layout_line(label, px(BUTTON_TEXT), &[run], None);
+            // With the borders.
+            f32::from(line.width).ceil() + 2. * BUTTON_PADDING + 2.
+        })
+        .sum();
+    let gaps = BUTTON_GAP * buttons.len().saturating_sub(1) as f32;
+    (ICON_COLUMN + texts + gaps + MARGIN).max(WIDTH)
+}
+
+/// How many lines `text` takes in a dialog of this width.
+fn lines(text: &str, size: f32, width: f32, cx: &App) -> usize {
     let mut wrapper = cx
         .text_system()
         .line_wrapper(font(".SystemUIFont"), px(size));
@@ -177,7 +204,11 @@ fn lines(text: &str, size: f32, cx: &App) -> usize {
         .map(|line| {
             let fragments = [LineFragment::text(line)];
             1 + wrapper
-                .wrap_line(&fragments, px(TEXT_WIDTH), IndentAdjustment::NoIndent)
+                .wrap_line(
+                    &fragments,
+                    px(width - ICON_COLUMN - MARGIN),
+                    IndentAdjustment::NoIndent,
+                )
                 .count()
         })
         .sum()
@@ -192,9 +223,11 @@ pub fn ask(
 ) -> Task<Option<usize>> {
     let (title, detail) = (title.into(), detail.into());
     let (answer, answered) = async_channel::bounded(1);
+    let buttons: Vec<SharedString> = buttons.iter().map(|label| (*label).into()).collect();
+    let width = width_for(&buttons, cx);
     // Grows with the text up to a point, after which it scrolls.
-    let title_height = TITLE_LINE * lines(&title, 12.5, cx) as f32;
-    let detail_height = (DETAIL_LINE * lines(&detail, 11.25, cx) as f32).min(400.);
+    let title_height = TITLE_LINE * lines(&title, 12.5, width, cx) as f32;
+    let detail_height = (DETAIL_LINE * lines(&detail, 11.25, width, cx) as f32).min(400.);
     // Padding above, between and around the buttons, which are 25 high.
     let height = (24. + title_height + 8. + detail_height + 16. + 25. + 16.).max(MIN_HEIGHT);
     // Where the user just clicked, which may not be the main display.
@@ -205,8 +238,7 @@ pub fn ask(
                 .find(|display| u64::from(display.id()) == id)
         })
         .map(|display| display.id());
-    let bounds = Bounds::centered(display, size(px(WIDTH), px(height)), cx);
-    let buttons = buttons.iter().map(|label| (*label).into()).collect();
+    let bounds = Bounds::centered(display, size(px(width), px(height)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: display,
@@ -333,4 +365,34 @@ pub fn error(title: impl Into<SharedString>, detail: impl Into<SharedString>, cx
     let (title, detail) = (title.into(), detail.into());
     log::error!("{title} {detail}");
     ask(title, detail, &["OK"], cx).detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    fn every_button_is_inside_the_window(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let width = |buttons: &[&'static str]| {
+            let answer = cx.update(|cx| ask("Question", "Detail", buttons, cx));
+            cx.run_until_parked();
+            let window = *cx.windows().last().unwrap();
+            let cx = &mut VisualTestContext::from_window(window, cx);
+            let mut bounds = |index: usize| {
+                let name: &'static str = format!("dialog-button-{index}").leak();
+                cx.debug_bounds(name).unwrap()
+            };
+            let (first, last) = (bounds(0), bounds(buttons.len() - 1));
+            let width = cx.update(|window, _| window.viewport_size().width);
+            assert!(first.left() >= px(ICON_COLUMN), "{first:?}");
+            assert!(last.right() <= width - px(MARGIN), "{last:?} of {width}");
+            cx.update(|window, _| window.remove_window());
+            drop(answer);
+            width
+        };
+        assert_eq!(width(&["OK"]), px(WIDTH));
+        assert!(width(&["Cancel", "Turn Off Key Presses", "Open System Settings"]) > px(WIDTH));
+    }
 }

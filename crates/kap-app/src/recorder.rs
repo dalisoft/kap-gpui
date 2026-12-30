@@ -722,7 +722,7 @@ fn explain_missing_keys(cx: &mut App) {
         "Kap cannot see key presses.",
         "Allow Kap in System Settings › Privacy & Security › Input Monitoring, then restart Kap. \
          You can also record without key presses.",
-        &["Cancel", "Turn Off Key Presses", "Open System Settings"],
+        &["Cancel", "Turn Off", "Open System Settings"],
         cx,
     );
     cx.spawn(async move |cx| match answer.await {
