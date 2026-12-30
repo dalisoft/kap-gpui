@@ -42,6 +42,8 @@ case "$target" in
     done
     codesign --force ${options[@]+"${options[@]}"} --entitlements packaging/entitlements.plist --sign "$identity" "$app"
     codesign --verify --deep --strict "$app"
+    # What macOS ties the permissions to: the certificate, or without one this very build.
+    codesign --display --requirements - "$app"
     if [ -z "${KAP_SKIP_DMG:-}" ]; then
       staging=$(mktemp -d "${TMPDIR:-/tmp}/kap.XXXXXX")
       cp -R "$app" "$staging/"
