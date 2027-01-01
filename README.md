@@ -31,13 +31,13 @@ The builds are not notarized by Apple. So that Kap opens without a warning, Home
 
 ### Windows with winget
 
-**Not available yet:** Microsoft is still reviewing the package in [microsoft/winget-pkgs#515972](https://github.com/microsoft/winget-pkgs/pull/515972). Once it is accepted, this will install Kap on Windows 10 or later:
+You need Windows 10 or later. This installs the [package](https://github.com/microsoft/winget-pkgs/tree/master/manifests/d/dalisoft/Kap-GPUI):
 
 ```powershell
 winget install dalisoft.Kap-GPUI
 ```
 
-Until then, use Scoop, Chocolatey or the setup file below.
+To update Kap, run `winget upgrade dalisoft.Kap-GPUI`. Microsoft reviews each version, so a new one can arrive there later than on the releases page. To remove it, run `winget uninstall dalisoft.Kap-GPUI`.
 
 ### Windows with Scoop
 
