@@ -27,7 +27,7 @@ brew install --cask dalisoft/tap/kap-gpui
 
 None of them deletes your recordings. The app is called `Kap.app`, like the original. If you have that one from Homebrew, remove it first with `brew uninstall --cask kap`.
 
-The builds are not notarized by Apple. When macOS refuses to open Kap, go to **System Settings → Privacy & Security** and choose **Open Anyway**. After an update, macOS can ask for the screen recording permission again.
+The builds are not notarized by Apple. So that Kap opens without a warning, Homebrew removes the mark of a download (`com.apple.quarantine`) from it. If you install it from a `.dmg` file and macOS refuses to open it, go to **System Settings → Privacy & Security** and choose **Open Anyway**.
 
 ### Windows with winget
 
